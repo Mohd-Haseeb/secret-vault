@@ -30,9 +30,12 @@ function withIosAutofill(config) {
   const bundleId = requireBundleId(config.ios?.bundleIdentifier);
   const appleTeamId = process.env.APPLE_TEAM_ID || config.ios?.appleTeamId;
   if (!appleTeamId) {
-    throw new Error(
-      '[withIosAutofill] IOS_AUTOFILL=1 needs an Apple team id to sign the AutoFill extension. ' +
-        'Set APPLE_TEAM_ID (the iOS workflow passes the APPLE_TEAM_ID secret) or ios.appleTeamId.',
+    // Fine for an unsigned (compile-check) build. A signed build gets the team from the
+    // workflow's DEVELOPMENT_TEAM (read from the provisioning profile when the secret is unset).
+    console.warn(
+      '[withIosAutofill] No Apple team id (APPLE_TEAM_ID or ios.appleTeamId): the AutoFill ' +
+        'extension target is generated without one. Unsigned builds work; for a signed build set ' +
+        'the APPLE_TEAM_ID secret or provide the signing secrets.',
     );
   }
   const ownGroup = `$(AppIdentifierPrefix)${bundleId}`;
