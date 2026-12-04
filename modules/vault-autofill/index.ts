@@ -562,8 +562,9 @@ export async function deriveKeyPbkdf2Native(
 }
 
 /**
- * Whether this build has a native Argon2id (Android: Bouncy Castle, iOS: libsodium).
- * The pure-JS fallback is far too slow on Hermes to offer Argon2id exports without it.
+ * Whether this build has a native Argon2id (Android only: Bouncy Castle). The pure-JS
+ * fallback is far too slow on Hermes to offer Argon2id exports without it, so iOS can
+ * restore v2 backups (slowly, in JS) but not create them.
  */
 export function hasNativeArgon2id(): boolean {
   return typeof native?.deriveKeyArgon2id === 'function';

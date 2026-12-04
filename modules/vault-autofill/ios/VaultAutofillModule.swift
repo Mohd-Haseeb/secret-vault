@@ -4,7 +4,6 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import NetworkExtension
-import Sodium
 import UIKit
 import UniformTypeIdentifiers
 
@@ -20,7 +19,7 @@ import UniformTypeIdentifiers
 //   credentialService  {id, password, totp?}
 // Everything that touches the shared group or ASCredentialIdentityStore is a no-op
 // unless the app was built with IOS_AUTOFILL=1 (Info.plist key
-// SecretVaultAutofillEnabled). copySensitive, deriveKeyPbkdf2 and deriveKeyArgon2id always work.
+// SecretVaultAutofillEnabled). copySensitive and deriveKeyPbkdf2 always work.
 //
 // "options" in metaService holds {copyTotpAfterFill, enabled}; the extension
 // offers nothing unless enabled is true.
@@ -1025,32 +1024,6 @@ public class VaultAutofillModule: Module {
         throw vaultError("PBKDF2 failed", code: 2)
       }
       return Data(derived).base64EncodedString()
-    }
-
-    // Argon2id v1.3 (libsodium) for v2 backups; pure JS takes minutes on Hermes.
-    // libsodium supports only p = 1 and a 16-byte salt: anything else throws, and JS
-    // falls back to its own implementation. `m` is in KiB (Argon2's m).
-    AsyncFunction("deriveKeyArgon2id") { (password: String, saltBase64: String, t: Int, m: Int, p: Int) -> String in
-      guard t >= 1, t <= 16, m >= 1024, m <= 1_048_576 else {
-        throw vaultError("Invalid Argon2id parameters", code: 3)
-      }
-      guard p == 1 else {
-        throw vaultError("Unsupported Argon2id parallelism", code: 4)
-      }
-      guard let salt = Data(base64Encoded: saltBase64), salt.count == 16 else {
-        throw vaultError("Invalid salt", code: 1)
-      }
-      guard let key = Sodium().pwHash.hash(
-        outputLength: 32,
-        passwd: Array(password.utf8),
-        salt: [UInt8](salt),
-        opsLimit: t,
-        memLimit: m * 1024,
-        alg: .Argon2ID13
-      ) else {
-        throw vaultError("Argon2id failed", code: 2)
-      }
-      return Data(key).base64EncodedString()
     }
 
     // ---- Security-scoped backup folder picker ----

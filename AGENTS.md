@@ -66,7 +66,7 @@ This repository is a local-only secret manager mobile app built with Expo, React
   - local Expo module. Android: `AutofillService` (fill, save prompt, inline keyboard
     suggestions, 2FA fill), auth activity, encrypted native store, Quick Settings tile,
     launcher shortcuts, sensitive clipboard, native PBKDF2 and Argon2id (Bouncy Castle). iOS:
-    sensitive clipboard, native PBKDF2 and Argon2id (libsodium, `Sodium` pod), the
+    sensitive clipboard, native PBKDF2 (no native Argon2id, see Encrypted backup), the
     security-scoped backup folder picker, and the credential-store bridge (only active with
     `IOS_AUTOFILL=1`)
   - `index.ts` is the JS API; every function no-ops safely on web, Expo Go and Jest
@@ -324,10 +324,12 @@ secrets, password history), encrypted with a user-chosen password:
   (v2, opt-in: `t=3, m=65536, p=1`, random 16-byte salt), then AES-256-GCM via `expo-crypto`
   with versioned AAD (`secret-vault-backup:v1` / `:v2`); format is self-describing JSON
   (`src/backup/`), and restore/verify open both
-- both KDFs run natively first (`deriveKeyPbkdf2Native`, `deriveKeyArgon2idNative`: Android
-  Bouncy Castle, iOS libsodium, which only supports p=1 and 16-byte salts) and fall back to
-  `@noble/hashes` with identical output. Pure-JS Argon2id takes minutes on Hermes, so
-  `BackupScreen` offers "Stronger (Argon2id)" only when `hasNativeArgon2id()`
+- both KDFs run natively first where available (`deriveKeyPbkdf2Native` on Android and iOS,
+  `deriveKeyArgon2idNative` on Android only, Bouncy Castle) and fall back to `@noble/hashes`
+  with identical output. Pure-JS Argon2id takes minutes on Hermes, so `BackupScreen` offers
+  "Stronger (Argon2id)" only when `hasNativeArgon2id()`: iOS restores v2 files (slowly, in JS)
+  but doesn't create them. The `Sodium` pod (libsodium) was tried for iOS and removed: its
+  prebuilt library didn't link in the CI build
 - export requires device auth whenever the device has a screen lock (without one there is
   nothing to prompt with); minimum backup password length is 10
 - export reads every value strictly and creates no file if any entry can't be read
@@ -506,8 +508,8 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 - iOS real-device native install requires Apple Developer Program membership for EAS distribution
 - Verified apps are Android-only. Passkeys: Android 14+ (Credential Manager); on iOS 17+ the
   AutoFill extension is also a passkey provider (`ProvidesPasskeys`, synced with the vault like
-  Android), only with `IOS_AUTOFILL=1`, and UNVERIFIED: that Swift (and the iOS folder picker
-  and libsodium Argon2id) has never been compiled
+  Android), only with `IOS_AUTOFILL=1`, and UNVERIFIED: the extension's Swift has never been
+  compiled (the module's Swift, incl. the folder picker and passkey bridge, compiles in CI)
 - Passkey interop with real sites and browsers is unverified until tested on a device (see
   `docs/PASSKEYS.md`)
 
