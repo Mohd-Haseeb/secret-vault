@@ -15,41 +15,52 @@ This separation is intentional and should be preserved.
 
 ## Data model
 
-### Secret values
+### Secret values (`expo-secure-store`, keychain service `local-secret-vault`)
 
-- stored individually in `expo-secure-store`
-- keyed by secret ID
-- retrieved only when needed for reveal/copy/edit/delete/pin flows
+Per entry, read only when needed (reveal, copy, edit, autofill mirror, backup):
 
-### Secret metadata
+- `secret.<id>`: primary value (password, card number, Wi-Fi password, API key, SSH key, bank account/IBAN, note body,
+  passkey PKCS#8 private key)
+- `fields.<id>`: secret template and custom hidden fields (CVV, PIN, SSH passphrase, custom hidden values, ...)
+- `totp.<id>`: otpauth URI
+- `history.<id>`: up to 10 previous primary values
 
-Stored in the local metadata index:
+Also `local-secret-vault.autoBackupKey` (derived automatic-backup key, see AGENTS.md).
 
-- `id`
-- `label`
-- `notes`
-- `tags`
-- `collection`
-- `pinned`
-- `createdAt`
-- `updatedAt`
+### Secret metadata (index `local-secret-vault.index`, `SecretSummary` in `src/types.ts`)
 
-The metadata index is used for:
+All fields after `updatedAt` are optional so older records keep loading:
 
-- list rendering
-- search
-- tag filtering
-- collection filtering
-- sorting
+- `id`, `label`, `notes`, `tags`, `collection`, `pinned`, `createdAt`, `updatedAt`
+- `kind`: `login | card | wifi | apiKey | sshKey | bank | note | secret | passkey` (missing = inferred)
+- `deletedAt`: optional ISO timestamp when soft-deleted into Recently Deleted (`TrashScreen`, auto-purged after 30 days; excluded from active `entries`, autofill, passkey sync, search, and health checks)
+- `username`, `websites` (domains or Android package names), `appCerts`
+  (package -> signing-cert SHA-256 hashes, "verified apps")
+- `fields`: non-secret template fields (card holder, expiry, SSID; for passkeys rp id,
+  user, credential id, user handle and the binding: `origin` or `appPackage` + cert)
+- `secretFieldKeys`, `hasTotp`, `historyCount`: flags for what exists in secure storage
+- `codeOnly`: a login saved for its 2FA code only (no password; only with `hasTotp`). The list's
+  copy button copies the code, detail hides the password row, health skips it, and native
+  autofill offers it for 2FA fields only (`hasPassword: false` in the native index; not mirrored
+  to iOS)
+- `passwordChangedAt`, `lastViewedAt`, `lastCopiedAt`, `lastAutofilledAt`
 
-### Settings
+The index drives list rendering, search, tag/collection filters, sorting and password
+health; it never holds secret values. `vaultStorage.ts` caches the parsed index in memory.
 
-Stored separately from vault data:
+### Settings (AsyncStorage `local-secret-vault.settings`, `VaultSettings`)
 
-- `lockTimeout`
-- `clipboardTimeout`
-- `requireAuthOnReveal`
-- `blockScreenshots`
+Stored separately from vault data, sanitized on load (`settingsStorage.ts`):
+
+- `lockTimeout` (immediate, 15s, 30s, 60s; default immediate)
+- `clipboardTimeout` (15s, 45s, 90s; default 45s)
+- `requireAuthOnReveal` (default on)
+- `blockScreenshots` (default on)
+- `autofillEnabled` (default off), `autofillCopyTotp` (on), `autofillOfferSave` (on)
+- `autoBackupEnabled` (default off; onboarding turns it on for new installs)
+
+Other AsyncStorage data: `local-secret-vault.autoBackupStatus` (no secrets) and `ui.*` flags
+(`src/storage/uiPrefs.ts`: onboarding done, dismissed tips).
 
 ## Main modules
 
@@ -83,6 +94,37 @@ Responsibilities:
 - provide defaults
 - normalize stored settings
 
+### Feature modules (Dec 2026)
+
+- `src/import/`: pure parsers and planning for other apps' exports; `VaultProvider`
+  holds the parsed file only in a ref (`previewImport` / `commitImport`)
+- `src/backup/` + `src/vault/autoBackupController.ts` + `src/vault/useAutoBackup.ts`:
+  encrypted backup format (v1 PBKDF2-SHA256 600k and v2 Argon2id + AES-256-GCM), automatic backups
+  (dirty flag, 45 s debounce, on background, newest 5 kept) into a SAF folder (Android) or a
+  security-scoped bookmarked folder / `Documents/Backups` fallback (iOS)
+- `src/vault/passkeys.ts`: `passkey` entries mirrored to/from the native Credential Manager (Android 14+)
+  and AutoFill Credential Provider (iOS 17+) providers, including passkey replacement deduplication;
+  native passkeys are synced into the vault before the native store is cleared
+- `src/vault/appCerts.ts`: signing-certificate hashes per app package ("verified apps")
+- `src/onboarding/` + `src/screens/onboarding/`: first-run flow, gated by `uiPrefs`
+- `modules/vault-autofill/`: Android autofill service, Credential Manager provider
+  (passwords + passkeys), app signing-cert checks, Wi-Fi join; see `docs/PASSKEYS.md`
+
+### Config plugins (`plugins/`, run on `expo prebuild`)
+
+- `withDesktopWindowing.js`: density/fontScale config changes for desktop-mode moves
+- `withReleaseSigning.js`: release signing from `~/.gradle/gradle.properties`
+- `withModernDialogs.js`: Material 3 theme for `Alert.alert` dialogs on Android
+- `withReleaseNoNetwork.js`: writes `android/app/src/release/AndroidManifest.xml`
+  removing `INTERNET` and `SYSTEM_ALERT_WINDOW` from release builds (debug keeps them for
+  Metro); `app.config.js` also blocks the legacy storage permissions in all builds
+- `withIosAutofill.js` (`IOS_AUTOFILL=1`), `withIosWifiJoin.js` (`IOS_WIFI_JOIN=1`): opt-in
+  iOS capabilities, added by `app.config.js`
+
+Leaving the app on purpose (system settings, pickers, share sheet) goes through
+`noteLeavingApp()` or an action that sets the same marker, so the vault gets a short lock
+grace instead of locking under the "immediately" timeout.
+
 ## Screen design
 
 ### Vault List
@@ -103,6 +145,13 @@ Responsibilities:
 ### Settings
 
 - user-controlled security and UX behavior
+
+### Other screens
+
+- `Backup` (manual export/restore with PBKDF2 v1 or Argon2id v2, automatic backups, orphaned-secret recovery),
+  `Import` (other apps' exports including custom hidden fields and SSH/bank items), `Trash` (30-day Recently Deleted),
+  `PasswordGenerator`, `PasswordHealth` (weak/common/reused/old passwords, expiring cards, old API keys),
+  `Duplicates`, `TotpScan` (2FA QR), `Onboarding` (first run)
 
 ## Security notes
 

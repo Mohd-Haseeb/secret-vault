@@ -1,0 +1,407 @@
+import { argon2idAsync } from '@noble/hashes/argon2.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import {
+  aesDecryptAsync,
+  aesEncryptAsync,
+  AESEncryptionKey,
+  AESSealedData,
+  getRandomBytes,
+} from 'expo-crypto';
+import { deriveKeyArgon2idNative, deriveKeyPbkdf2Native } from '../../modules/vault-autofill';
+import { bytesToBase64 } from '../utils/base64';
+
+/**
+ * Backup file = JSON:
+ * v1:
+ * {
+ *   format: "secret-vault-backup", version: 1,
+ *   kdf:    { name: "PBKDF2-SHA256", iterations, salt: <b64 16 bytes> },
+ *   cipher: { name: "AES-256-GCM", iv: <b64 12 bytes>, tag: <b64 16 bytes>, aad: "secret-vault-backup:v1" },
+ *   data:   <b64 ciphertext, WITHOUT tag>
+ * }
+ * v2:
+ * {
+ *   format: "secret-vault-backup", version: 2,
+ *   kdf:    { name: "Argon2id", t, m, p, salt: <b64 16 bytes> },
+ *   cipher: { name: "AES-256-GCM", iv: <b64 12 bytes>, tag: <b64 16 bytes>, aad: "secret-vault-backup:v2" },
+ *   data:   <b64 ciphertext, WITHOUT tag>
+ * }
+ * Decrypt anywhere: AES-256-GCM(key, iv, aad=utf8(cipher.aad), ciphertext||tag).
+ */
+export const BACKUP_FORMAT = 'secret-vault-backup';
+export const BACKUP_VERSION = 1;
+export const BACKUP_VERSION_V2 = 2;
+export const BACKUP_AAD = 'secret-vault-backup:v1';
+export const BACKUP_AAD_V2 = 'secret-vault-backup:v2';
+export const BACKUP_KDF_NAME = 'PBKDF2-SHA256';
+export const BACKUP_KDF_ARGON2ID = 'Argon2id';
+export const BACKUP_CIPHER_NAME = 'AES-256-GCM';
+export const DEFAULT_ITERATIONS = 600_000;
+export const MIN_ITERATIONS = 100_000;
+export const MAX_ITERATIONS = 5_000_000;
+export const DEFAULT_ARGON2_T = 3;
+export const DEFAULT_ARGON2_M = 65_536;
+export const DEFAULT_ARGON2_P = 1;
+export const MIN_ARGON2_T = 1;
+export const MAX_ARGON2_T = 16;
+export const MIN_ARGON2_M = 1024;
+export const MAX_ARGON2_M = 1_048_576;
+export const MIN_ARGON2_P = 1;
+export const MAX_ARGON2_P = 8;
+export { MIN_BACKUP_PASSWORD_LENGTH } from './constants';
+
+export type BackupErrorCode =
+  | 'invalid-format'
+  | 'unsupported-version'
+  | 'wrong-password';
+
+export class BackupError extends Error {
+  constructor(public code: BackupErrorCode, message?: string) {
+    super(message ?? code);
+    this.name = 'BackupError';
+  }
+}
+
+export type Argon2Params = {
+  t?: number;
+  m?: number;
+  p?: number;
+};
+
+export type EncryptBackupOptions = {
+  kdf?: 'pbkdf2' | 'argon2id';
+  iterations?: number;
+  argon2?: Argon2Params;
+};
+
+export type BackupKdfV1 = { name: string; iterations: number; salt: string };
+export type BackupKdfV2 = { name: string; t: number; m: number; p: number; salt: string };
+
+export type BackupFileV1 = {
+  format: typeof BACKUP_FORMAT;
+  version: 1;
+  kdf: BackupKdfV1;
+  cipher: { name: string; iv: string; tag: string; aad?: string };
+  data: string;
+};
+
+export type BackupFileV2 = {
+  format: typeof BACKUP_FORMAT;
+  version: 2;
+  kdf: BackupKdfV2;
+  cipher: { name: string; iv: string; tag: string; aad?: string };
+  data: string;
+};
+
+export type BackupFile = BackupFileV1 | BackupFileV2;
+
+export { bytesToBase64 };
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+export function base64ToBytes(input: string): Uint8Array {
+  const clean = input.replace(/\s+/g, '');
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw new BackupError('invalid-format', 'Invalid base64');
+  }
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((clean.length / 4) * 3 - padding);
+  let o = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    let n = 0;
+    for (let j = 0; j < 4; j += 1) {
+      const c = clean[i + j];
+      n = (n << 6) | (c === '=' ? 0 : B64.indexOf(c));
+    }
+    if (o < out.length) out[o++] = (n >> 16) & 255;
+    if (o < out.length) out[o++] = (n >> 8) & 255;
+    if (o < out.length) out[o++] = n & 255;
+  }
+  return out;
+}
+
+/** PBKDF2-HMAC-SHA256 32-byte key: native first, pure-JS fallback. Identical output. */
+export async function deriveBackupKey(
+  password: string,
+  salt: Uint8Array,
+  iterations: number,
+): Promise<Uint8Array> {
+  const native = await deriveKeyPbkdf2Native(password, bytesToBase64(salt), iterations);
+  if (native) {
+    const bytes = base64ToBytes(native);
+    if (bytes.length === 32) return bytes;
+  }
+  return pbkdf2Async(sha256, new TextEncoder().encode(password), salt, {
+    c: iterations,
+    dkLen: 32,
+  });
+}
+
+/**
+ * A key derived once from a backup password (automatic backups store this, never
+ * the password). Re-using one salt with a fresh random IV per file is safe for
+ * AES-GCM, and every file is still a plain v1 backup the normal restore opens
+ * with the password.
+ */
+export type BackupKeyMaterial = { key: Uint8Array; salt: Uint8Array; iterations: number };
+
+export async function createBackupKeyMaterial(
+  password: string,
+  iterations: number = DEFAULT_ITERATIONS,
+): Promise<BackupKeyMaterial> {
+  const salt = getRandomBytes(16);
+  const key = await deriveBackupKey(password, salt, iterations);
+  return { key, salt, iterations };
+}
+
+/** Argon2id (v1.3) 32-byte key: native first (pure JS takes minutes on Hermes), JS fallback. Identical output. */
+export async function deriveBackupKeyArgon2id(
+  password: string,
+  salt: Uint8Array,
+  params: Argon2Params = {},
+): Promise<Uint8Array> {
+  const t = params.t ?? DEFAULT_ARGON2_T;
+  const m = params.m ?? DEFAULT_ARGON2_M;
+  const p = params.p ?? DEFAULT_ARGON2_P;
+  if (
+    !Number.isInteger(t) ||
+    t < MIN_ARGON2_T ||
+    t > MAX_ARGON2_T ||
+    !Number.isInteger(m) ||
+    m < MIN_ARGON2_M ||
+    m > MAX_ARGON2_M ||
+    !Number.isInteger(p) ||
+    p < MIN_ARGON2_P ||
+    p > MAX_ARGON2_P
+  ) {
+    throw new BackupError('invalid-format', 'Invalid Argon2id parameters');
+  }
+  const native = await deriveKeyArgon2idNative(password, bytesToBase64(salt), t, m, p);
+  if (native) {
+    const bytes = base64ToBytes(native);
+    if (bytes.length === 32) return bytes;
+  }
+  return argon2idAsync(new TextEncoder().encode(password), salt, {
+    t,
+    m,
+    p,
+    dkLen: 32,
+  });
+}
+
+async function sealBackupPayload(
+  plaintext: string,
+  keyBytes: Uint8Array,
+  aad: string,
+): Promise<{ iv: string; tag: string; data: string }> {
+  const key = await AESEncryptionKey.import(keyBytes);
+  const sealed = await aesEncryptAsync(new TextEncoder().encode(plaintext), key, {
+    nonce: { length: 12 },
+    tagLength: 16,
+    additionalData: new TextEncoder().encode(aad),
+  });
+  return {
+    iv: await sealed.iv('base64'),
+    tag: await sealed.tag('base64'),
+    data: await sealed.ciphertext({ includeTag: false, encoding: 'base64' }),
+  };
+}
+
+/** Encrypts with an already derived key (fresh random IV) and returns the serialized v1 backup file. Does not wipe `material`. */
+export async function encryptBackupWithKey(
+  plaintext: string,
+  material: BackupKeyMaterial,
+): Promise<string> {
+  const { iv, tag, data } = await sealBackupPayload(plaintext, material.key, BACKUP_AAD);
+  const file: BackupFileV1 = {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    kdf: {
+      name: BACKUP_KDF_NAME,
+      iterations: material.iterations,
+      salt: bytesToBase64(material.salt),
+    },
+    cipher: {
+      name: BACKUP_CIPHER_NAME,
+      iv,
+      tag,
+      aad: BACKUP_AAD,
+    },
+    data,
+  };
+  return JSON.stringify(file, null, 2);
+}
+
+/** Encrypts `plaintext` (UTF-8 string) with Argon2id + AES-256-GCM and returns a serialized v2 backup file. */
+export async function encryptBackupV2(
+  plaintext: string,
+  password: string,
+  params: Argon2Params = {},
+): Promise<string> {
+  const t = params.t ?? DEFAULT_ARGON2_T;
+  const m = params.m ?? DEFAULT_ARGON2_M;
+  const p = params.p ?? DEFAULT_ARGON2_P;
+  const salt = getRandomBytes(16);
+  const keyBytes = await deriveBackupKeyArgon2id(password, salt, { t, m, p });
+  try {
+    const { iv, tag, data } = await sealBackupPayload(plaintext, keyBytes, BACKUP_AAD_V2);
+    const file: BackupFileV2 = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION_V2,
+      kdf: {
+        name: BACKUP_KDF_ARGON2ID,
+        t,
+        m,
+        p,
+        salt: bytesToBase64(salt),
+      },
+      cipher: {
+        name: BACKUP_CIPHER_NAME,
+        iv,
+        tag,
+        aad: BACKUP_AAD_V2,
+      },
+      data,
+    };
+    return JSON.stringify(file, null, 2);
+  } finally {
+    keyBytes.fill(0);
+  }
+}
+
+/** Encrypts `plaintext` (UTF-8 string) and returns the serialized backup file. */
+export async function encryptBackup(
+  plaintext: string,
+  password: string,
+  iterationsOrOptions: number | EncryptBackupOptions = DEFAULT_ITERATIONS,
+): Promise<string> {
+  if (typeof iterationsOrOptions === 'object' && iterationsOrOptions !== null) {
+    if (iterationsOrOptions.kdf === 'argon2id') {
+      return encryptBackupV2(plaintext, password, iterationsOrOptions.argon2);
+    }
+    const iterations = iterationsOrOptions.iterations ?? DEFAULT_ITERATIONS;
+    const material = await createBackupKeyMaterial(password, iterations);
+    try {
+      return await encryptBackupWithKey(plaintext, material);
+    } finally {
+      material.key.fill(0);
+    }
+  }
+  const material = await createBackupKeyMaterial(password, iterationsOrOptions);
+  try {
+    return await encryptBackupWithKey(plaintext, material);
+  } finally {
+    material.key.fill(0);
+  }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Validates and parses the v1 or v2 envelope (no decryption). */
+export function parseBackupFile(text: string): BackupFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new BackupError('invalid-format');
+  }
+  const file = parsed as Record<string, unknown> | null;
+  if (!file || typeof file !== 'object' || Array.isArray(file) || file.format !== BACKUP_FORMAT) {
+    throw new BackupError('invalid-format');
+  }
+  if (
+    typeof file.version !== 'number' ||
+    !Number.isInteger(file.version) ||
+    file.version < BACKUP_VERSION ||
+    file.version > BACKUP_VERSION_V2
+  ) {
+    throw new BackupError('unsupported-version');
+  }
+
+  const kdf = file.kdf as Record<string, unknown> | null | undefined;
+  const cipher = file.cipher as Record<string, unknown> | null | undefined;
+  if (
+    !kdf ||
+    typeof kdf !== 'object' ||
+    !isNonEmptyString(kdf.salt) ||
+    !cipher ||
+    typeof cipher !== 'object' ||
+    cipher.name !== BACKUP_CIPHER_NAME ||
+    !isNonEmptyString(cipher.iv) ||
+    !isNonEmptyString(cipher.tag) ||
+    (cipher.aad !== undefined && typeof cipher.aad !== 'string') ||
+    typeof file.data !== 'string'
+  ) {
+    throw new BackupError('invalid-format');
+  }
+
+  const salt = base64ToBytes(kdf.salt);
+  if (salt.length < 8 || salt.length > 64) throw new BackupError('invalid-format');
+  if (base64ToBytes(cipher.iv).length !== 12) throw new BackupError('invalid-format');
+  if (base64ToBytes(cipher.tag).length !== 16) throw new BackupError('invalid-format');
+
+  if (file.version === BACKUP_VERSION) {
+    if (
+      kdf.name !== BACKUP_KDF_NAME ||
+      typeof kdf.iterations !== 'number' ||
+      !Number.isInteger(kdf.iterations) ||
+      kdf.iterations < MIN_ITERATIONS ||
+      kdf.iterations > MAX_ITERATIONS
+    ) {
+      throw new BackupError('invalid-format');
+    }
+    return file as unknown as BackupFileV1;
+  }
+
+  if (
+    kdf.name !== BACKUP_KDF_ARGON2ID ||
+    typeof kdf.t !== 'number' ||
+    !Number.isInteger(kdf.t) ||
+    kdf.t < MIN_ARGON2_T ||
+    kdf.t > MAX_ARGON2_T ||
+    typeof kdf.m !== 'number' ||
+    !Number.isInteger(kdf.m) ||
+    kdf.m < MIN_ARGON2_M ||
+    kdf.m > MAX_ARGON2_M ||
+    typeof kdf.p !== 'number' ||
+    !Number.isInteger(kdf.p) ||
+    kdf.p < MIN_ARGON2_P ||
+    kdf.p > MAX_ARGON2_P
+  ) {
+    throw new BackupError('invalid-format');
+  }
+  return file as unknown as BackupFileV2;
+}
+
+/** Decrypts a serialized v1 or v2 backup. Throws BackupError. */
+export async function decryptBackup(
+  text: string,
+  password: string,
+): Promise<string> {
+  const file = parseBackupFile(text);
+  const saltBytes = base64ToBytes(file.kdf.salt);
+  const keyBytes =
+    file.version === BACKUP_VERSION_V2
+      ? await deriveBackupKeyArgon2id(password, saltBytes, {
+          t: file.kdf.t,
+          m: file.kdf.m,
+          p: file.kdf.p,
+        })
+      : await deriveBackupKey(password, saltBytes, file.kdf.iterations);
+  const defaultAad = file.version === BACKUP_VERSION_V2 ? BACKUP_AAD_V2 : BACKUP_AAD;
+  try {
+    const key = await AESEncryptionKey.import(keyBytes);
+    const sealed = AESSealedData.fromParts(file.cipher.iv, file.data, file.cipher.tag);
+    const plain = await aesDecryptAsync(sealed, key, {
+      additionalData: new TextEncoder().encode(file.cipher.aad ?? defaultAad),
+    });
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new BackupError('wrong-password');
+  } finally {
+    keyBytes.fill(0);
+  }
+}

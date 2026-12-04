@@ -2,7 +2,7 @@
 
 # dependencies
 node_modules/
-package-lock.json
+# package-lock.json is committed on purpose (CI runs `npm ci`).
 
 # Expo
 .expo/
@@ -12,6 +12,12 @@ expo-env.d.ts
 
 # Native
 .kotlin/
+.gradle/
+.cxx/
+# local Expo module build outputs (Gradle, CMake)
+modules/**/android/build/
+modules/**/android/.cxx/
+modules/**/ios/build/
 *.orig.*
 *.jks
 *.p8
@@ -40,3 +46,4 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+

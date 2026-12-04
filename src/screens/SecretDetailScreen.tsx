@@ -1,468 +1,825 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useIsFocused } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { canAddWifiNetwork } from '../../modules/vault-autofill';
+import FadeIn from '../components/app/FadeIn';
+import FieldRow from '../components/entry/FieldRow';
+import { PasswordHistoryEmpty, PasswordHistoryRow } from '../components/entry/PasswordHistoryList';
+import QrCodeView from '../components/entry/QrCodeView';
+import { isAppPackage } from '../components/entry/sites';
+import { TotpCodeDisplay, useTotp } from '../components/entry/TotpCodeView';
+import { totpSpokenLabel } from '../components/entry/totpWindow';
+import VerifiedBadge from '../components/entry/VerifiedBadge';
+import IconButton from '../components/IconButton';
+import Monogram from '../components/Monogram';
+import { Button, Fab, haptics, ListRow, Section, Sheet, useConfirm } from '../components/ui';
+import { animateNextLayout, motion } from '../components/ui/motion';
+import { RootStackParamList } from '../navigation/types';
+import { layout, radii } from '../theme';
+import { makeStyles, useTheme } from '../theming';
+import { EntryKind, PasswordHistoryItem, SecretBundle, TotpParams } from '../types';
+import { ENTRY_TEMPLATES, resolveEntryKind } from '../vault/templates';
+import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 import {
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
-import { RootStackParamList } from '../../App';
-import GlassSurface from '../components/GlassSurface';
-import { useVault } from '../vault/VaultProvider';
+  buildWifiQrPayload,
+  formatAbsoluteDate,
+  wifiDetails,
+  formatCardNumber,
+  formatRelativeTime,
+  parseTotp,
+} from '../vault/vaultHelpers';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'SecretDetail'>;
 
+const PRIMARY_KEY = '__primary';
+
+/** Fires a success haptic when a vault copy action reports success (it shows the toast itself). */
+async function copied(action: Promise<boolean>): Promise<boolean> {
+  const ok = await action;
+  if (ok) haptics.success();
+  return ok;
+}
+
+/**
+ * The entry's kind as a noun in labels ("Delete Wi-Fi network", not "Delete
+ * wi-fi"); spoken labels use it too so they match the visible text.
+ */
+const KIND_NOUN: Record<EntryKind, string> = {
+  login: 'login',
+  card: 'card',
+  wifi: 'Wi-Fi network',
+  apiKey: 'API key',
+  sshKey: 'SSH key',
+  bank: 'bank account',
+  note: 'note',
+  secret: 'secret',
+  passkey: 'passkey',
+};
+
+const MONO_FIELD_KEYS = new Set(['publicKey', 'fingerprint', 'routing', 'keyId']);
+
+/** iOS can't present the share sheet until the QR sheet's modal has gone. */
+const IOS_SHEET_DISMISS_MS = 350;
+
+/** Where the shared image can go, in the platform's own words. */
+const NEARBY_SHARE = Platform.OS === 'ios' ? 'AirDrop' : 'Quick Share';
+
+type RevealedTotpRowProps = {
+  params: TotpParams;
+  onCopy: () => Promise<boolean | undefined>;
+  onHide: () => void;
+  disabled: boolean;
+};
+
+/**
+ * The revealed 2FA code. Ticks on its own, so only this row re-renders each
+ * second, and the row's spoken label carries the digits (a fixed "2FA code"
+ * label would hide them from screen readers).
+ */
+const RevealedTotpRow: React.FC<RevealedTotpRowProps> = ({ params, onCopy, onHide, disabled }) => {
+  const totp = useTotp(params);
+  return (
+    <FieldRow
+      label="2FA code"
+      pressLabel={`2FA code ${totpSpokenLabel(totp.code, totp.secondsRemaining)}`}
+      onToggleReveal={onHide}
+      revealed
+      onCopy={onCopy}
+      copyLabel="Copy 2FA code"
+      disabled={disabled}
+    >
+      <TotpCodeDisplay {...totp} accessible={false} />
+    </FieldRow>
+  );
+};
+
 const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
-  const {
-    entries,
-    lockVersion,
-    statusMessage,
-    clearStatusMessage,
-    revealSecret,
-    copySecret,
-    loadDraftForEditing,
-    deleteSecret,
-    togglePinned,
-  } = useVault();
-  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const { colors, textStyles } = useTheme();
+  const styles = useStyles();
+  const isFocused = useIsFocused();
+  const confirm = useConfirm();
+  const { joinWifiNetwork, shareWifiQrImage, revealSecretBundle, revealTotp, copySecret, copyUsername, copyField, copySecretField, copyTotpCode, loadPasswordHistory, copyHistoryValue, loadDraftForEditing, deleteSecret, togglePinned, markEntryReviewed, showStatusMessage } = useVaultActions();
+  const lockVersion = useVaultState((s) => s.lockVersion);
+  const sessionLocked = useVaultState((s) => s.sessionLocked);
+  const [bundle, setBundle] = useState<SecretBundle | null>(null);
+  const [totpParams, setTotpParams] = useState<TotpParams | null>(null);
+  const [history, setHistory] = useState<PasswordHistoryItem[] | null>(null);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [isShareVisible, setIsShareVisible] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
-  const [isDeleteConfirmVisible, setIsDeleteConfirmVisible] = useState(false);
+  // Per-field visibility. Keys: PRIMARY_KEY or a secret field key. Values live in `bundle`.
+  const [shown, setShown] = useState<Record<string, boolean>>({});
+  const hasLeftRef = useRef(false);
 
-  const entry = entries.find((item) => item.id === route.params.secretID);
+  const secretID = route.params.secretID;
+  // Only this entry: other entries changing (e.g. "last viewed") don't re-render the screen.
+  const entry = useVaultState((s) => s.entries.find((item) => item.id === secretID));
 
-  useEffect(() => {
-    setRevealedSecret(null);
-    setIsDeleteConfirmVisible(false);
+  const clearRevealed = () => {
+    setBundle(null);
+    setShown({});
+    setTotpParams(null);
+    setHistory(null);
+    setIsShareVisible(false);
+  };
+
+  // Results of a reveal that started before a lock must not land after it.
+  const lockVersionRef = useRef(lockVersion);
+  lockVersionRef.current = lockVersion;
+  const busyRef = useRef(false);
+
+  // Layout effect: revealed values are gone before the first paint after a lock or an
+  // edit (also lets this screen be frozen on blur later without a stale frame).
+  useLayoutEffect(() => {
+    clearRevealed();
   }, [lockVersion, entry?.updatedAt]);
 
+  // Never leave a revealed value in state after leaving the screen.
+  const mountedRef = useRef(true);
+  const shareDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+      if (shareDelayRef.current) clearTimeout(shareDelayRef.current);
+      clearRevealed();
+    },
+    [],
+  );
+
+  // Revealed values and the Wi-Fi QR must not stay on screen (or in state) when another
+  // screen (the editor, a deep link) covers this one. Results of a reveal that finishes
+  // after that are dropped too.
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
   useEffect(() => {
-    if (!entry) {
+    if (!isFocused) clearRevealed();
+  }, [isFocused]);
+
+  // Opening an autofill-saved login counts as reviewing it: drop its "New" marker.
+  const needsReview = entry?.needsReview === true;
+  useEffect(() => {
+    if (needsReview && isFocused) void markEntryReviewed(secretID);
+  }, [needsReview, isFocused, markEntryReviewed, secretID]);
+
+  const leave = () => {
+    if (hasLeftRef.current) return;
+    hasLeftRef.current = true;
+    navigation.goBack();
+  };
+
+  const missing = !entry;
+  useEffect(() => {
+    if (missing) {
+      if (hasLeftRef.current) return;
+      hasLeftRef.current = true;
       navigation.goBack();
     }
-  }, [entry, navigation]);
+  }, [missing, navigation]);
+
+  const kind = entry ? resolveEntryKind(entry) : 'secret';
+  const template = ENTRY_TEMPLATES[kind];
+
+  const wifi = useMemo(() => (entry && kind === 'wifi' ? wifiDetails(entry) : null), [entry, kind]);
+  const wifiPayload = useMemo(
+    () => (wifi && bundle ? buildWifiQrPayload({ ...wifi, password: bundle.secret }) : null),
+    [wifi, bundle],
+  );
+  // Android can't add WEP networks from apps (WifiNetworkSuggestion has no WEP).
+  const canJoinWifi =
+    !!wifi && canAddWifiNetwork() && !(Platform.OS === 'android' && wifi.security === 'WEP');
+
+  // Header actions call the latest handlers through a ref, so the header only
+  // re-renders when what it shows (pinned / busy) changes.
+  const headerActions = useRef({ edit: () => {}, pin: () => {} });
+  const pinned = !!entry?.pinned;
+  // togglePinned resolves asynchronously; animate the hero's chip row in the very
+  // commit that shows the new value (render-phase, same pattern as VaultListScreen).
+  const lastPinned = useRef(pinned);
+  if (lastPinned.current !== pinned) {
+    lastPinned.current = pinned;
+    animateNextLayout('list');
+  }
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      // The hero shows the name; a second "Secret" title adds nothing.
+      title: '',
+      headerRight: missing
+        ? undefined
+        : () => (
+            <View style={styles.headerActions}>
+              <IconButton
+                name={pinned ? 'pin' : 'pin-outline'}
+                label={pinned ? 'Unpin from top of vault' : 'Pin to top of vault'}
+                color={pinned ? colors.accent : colors.textSoft}
+                onPress={() => headerActions.current.pin()}
+                disabled={isBusy}
+              />
+            </View>
+          ),
+    });
+  }, [navigation, pinned, isBusy, missing]);
+
+  // Long-press → "Show Wi-Fi QR" on the vault list opens this screen with `showWifiQr`.
+  // Cleared first so it isn't re-applied; revealing still asks for auth per settings.
+  const showWifiQrParam = route.params.showWifiQr === true;
+  const handleShareRef = useRef<() => Promise<void>>(async () => undefined);
+  useEffect(() => {
+    if (!showWifiQrParam || !entry || !isFocused || sessionLocked) return;
+    navigation.setParams({ showWifiQr: undefined });
+    if (kind === 'wifi') void handleShareRef.current();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showWifiQrParam, entry?.id, isFocused, sessionLocked]);
 
   if (!entry) {
     return null;
   }
 
-  const handleReveal = async () => {
-    if (revealedSecret) {
-      setRevealedSecret(null);
-      return;
-    }
-
+  /** Runs one action at a time; a second tap while one runs is ignored (no double prompts). */
+  const runBusy = async <T,>(work: () => Promise<T>): Promise<T | undefined> => {
+    if (busyRef.current) return undefined;
+    busyRef.current = true;
     setIsBusy(true);
-    const secret = await revealSecret(entry.id);
-    setRevealedSecret(secret);
-    setIsBusy(false);
+    try {
+      return await work();
+    } finally {
+      busyRef.current = false;
+      setIsBusy(false);
+    }
   };
 
-  const handleCopy = async () => {
-    setIsBusy(true);
-    await copySecret(entry.id);
-    setIsBusy(false);
+  const loadBundle = async (): Promise<SecretBundle | null> => {
+    if (bundle) return bundle;
+    const version = lockVersionRef.current;
+    const loaded = await revealSecretBundle(entry.id);
+    if (version !== lockVersionRef.current || !isFocusedRef.current) return null;
+    setBundle(loaded);
+    if (loaded?.totp) {
+      const parsed = parseTotp(loaded.totp);
+      if (parsed) setTotpParams(parsed);
+    }
+    return loaded;
+  };
+
+  // Toggle one field. The first reveal loads the whole bundle behind one auth
+  // prompt; later toggles just show/hide already-loaded values. Hiding the last
+  // visible field drops the bundle so nothing lingers in memory.
+  const toggleField = async (key: string) => {
+    if (shown[key]) {
+      const next = { ...shown, [key]: false };
+      setShown(next);
+      if (!Object.values(next).some(Boolean)) setBundle(null);
+      return;
+    }
+    if (bundle) {
+      haptics.light();
+      setShown({ ...shown, [key]: true });
+      return;
+    }
+    const loaded = await runBusy(loadBundle);
+    if (loaded) {
+      haptics.light();
+      setShown((prev) => ({ ...prev, [key]: true }));
+    }
+  };
+
+  const handleCopyPrimary = () => runBusy(() => copied(copySecret(entry.id)));
+  const handleCopyField = (key: string) => runBusy(() => copied(copySecretField(entry.id, key)));
+  const handleCopyUsername = () => copied(copyUsername(entry.id));
+  const handleCopyTotp = () => runBusy(() => copied(copyTotpCode(entry.id)));
+
+  const handleShowTotp = async () => {
+    if (totpParams) {
+      animateNextLayout('expand');
+      setTotpParams(null);
+      return;
+    }
+    const version = lockVersionRef.current;
+    const params = await runBusy(() => revealTotp(entry.id));
+    if (version !== lockVersionRef.current || !isFocusedRef.current) return;
+    if (params) haptics.light();
+    animateNextLayout('expand');
+    setTotpParams(params ?? null);
+  };
+
+  const handleShare = async () => {
+    const loaded = await runBusy(loadBundle);
+    if (loaded) {
+      haptics.light();
+      setIsShareVisible(true);
+    }
+  };
+
+  handleShareRef.current = handleShare;
+
+  const handleJoin = async () => {
+    const joined = await runBusy(() => joinWifiNetwork(entry.id));
+    if (joined) haptics.success();
+  };
+
+  const handleShareImage = async () => {
+    if (!wifi || !wifiPayload) return;
+    const payload = wifiPayload;
+    if (Platform.OS === 'ios') {
+      closeShare();
+      await new Promise<void>((resolve) => {
+        shareDelayRef.current = setTimeout(resolve, IOS_SHEET_DISMISS_MS);
+      });
+      // Left the screen (or locked) while the sheet was closing: don't open the share sheet.
+      if (!mountedRef.current || !isFocusedRef.current) return;
+    }
+    await runBusy(() => shareWifiQrImage(wifi.ssid, payload));
+  };
+
+  const closeShare = () => {
+    setIsShareVisible(false);
+    // The bundle was loaded only for the QR: drop it unless a field is shown.
+    if (!Object.values(shown).some(Boolean)) setBundle(null);
+  };
+
+  const handleHistory = async () => {
+    if (history) {
+      animateNextLayout('expand');
+      setHistory(null);
+      return;
+    }
+    setIsHistoryLoading(true);
+    const version = lockVersionRef.current;
+    try {
+      const loaded = await loadPasswordHistory(entry.id);
+      if (version === lockVersionRef.current && isFocusedRef.current) {
+        animateNextLayout('expand');
+        setHistory(loaded);
+      }
+    } finally {
+      setIsHistoryLoading(false);
+    }
   };
 
   const handleEdit = async () => {
-    setIsBusy(true);
-    const draft = await loadDraftForEditing(entry);
-    setIsBusy(false);
-    if (!draft) {
-      return;
-    }
-
+    const draft = await runBusy(() => loadDraftForEditing(entry));
+    if (!draft) return;
     navigation.navigate('SecretEditor', { draft });
   };
 
-  const handleDelete = async () => {
-    setIsDeleteConfirmVisible(true);
-  };
-
   const handleDeleteConfirm = async () => {
-    setIsBusy(true);
-    const didDelete = await deleteSecret(entry.id);
-    setIsBusy(false);
-    setIsDeleteConfirmVisible(false);
+    const didDelete = await runBusy(() => deleteSecret(entry.id));
     if (didDelete) {
-      navigation.goBack();
+      haptics.warning();
+      leave();
     }
   };
 
+  const confirmDelete = () => {
+    confirm({
+      // Short title: Android shows alert titles on one line.
+      title: 'Delete this entry?',
+      // Generic on purpose: a native dialog can outlive a lock, so it never names the entry.
+      message: 'It will be moved to Recently deleted for 30 days.',
+      confirmText: 'Delete',
+      destructive: true,
+      onConfirm: () => void handleDeleteConfirm(),
+    });
+  };
+
   const handlePinnedToggle = async () => {
-    setIsBusy(true);
-    await togglePinned(entry);
-    setIsBusy(false);
+    const ok = await runBusy(() => togglePinned(entry));
+    if (ok) haptics.selection();
+  };
+
+  headerActions.current = {
+    edit: () => void handleEdit(),
+    pin: () => void handlePinnedToggle(),
+  };
+
+  const copyHistoryItem = (index: number) => void copied(copyHistoryValue(entry.id, index));
+
+  // Opening a website deliberately does NOT call noteLeavingApp(): the user is
+  // leaving the app for a browser while this entry is on screen, which is the
+  // case the lock timeout exists for. With "Immediately" the vault locks on
+  // return, same as switching apps any other way.
+  const openSite = (site: string) => {
+    Linking.openURL(`https://${site}`).catch(() =>
+      showStatusMessage({ tone: 'error', text: 'Couldn’t open that website.' }),
+    );
+  };
+
+  const websites = entry.websites ?? [];
+  const primaryRevealed = !!bundle && !!shown[PRIMARY_KEY];
+  const secretKeys = entry.secretFieldKeys ?? [];
+  const extraBundleKeys = (bundle?.secretFields ?? [])
+    .filter((f) => f.value && !secretKeys.includes(f.key))
+    .map((f) => f.key);
+  const allSecretKeys = [...secretKeys, ...extraBundleKeys];
+  const secretLabel = (key: string) =>
+    template.secretFields.find((f) => f.key === key)?.label ??
+    bundle?.secretFields.find((f) => f.key === key)?.label ??
+    'Hidden field';
+  const optionLabel = (key: string, value: string) =>
+    template.fields.find((f) => f.key === key)?.options?.find((o) => o.value === value)?.label ??
+    value;
+  const templateFieldKeys = new Set(template.fields.map((f) => f.key));
+  const templateSecretKeys = new Set(template.secretFields.map((f) => f.key));
+  const visibleFields = (entry.fields ?? []).filter((f) => f.value);
+  const templateVisibleFields = visibleFields.filter((f) => templateFieldKeys.has(f.key));
+  const customVisibleFields = visibleFields.filter((f) => !templateFieldKeys.has(f.key));
+  const templateSecretKeyList = allSecretKeys.filter((k) => templateSecretKeys.has(k));
+  const customSecretKeyList = allSecretKeys.filter((k) => !templateSecretKeys.has(k));
+  const isWifi = kind === 'wifi';
+  const isCard = kind === 'card';
+  const isPasskey = kind === 'passkey';
+  const passkeyApp = entry.fields?.find((f) => f.key === 'appPackage')?.value;
+  const passkeySite =
+    entry.fields?.find((f) => f.key === 'rpName')?.value ||
+    entry.fields?.find((f) => f.key === 'rpId')?.value ||
+    passkeyApp ||
+    entry.label;
+  const passkeyUser =
+    entry.fields?.find((f) => f.key === 'userDisplayName')?.value ||
+    entry.fields?.find((f) => f.key === 'userName')?.value ||
+    entry.username;
+  const ssid = entry.fields?.find((f) => f.key === 'ssid')?.value ?? '';
+  const historyCount = entry.historyCount ?? 0;
+  const subtitle = [template.title, entry.collection].filter(Boolean).join(' · ');
+
+  const activity: [string, string][] = (
+    [
+      ['Created', formatAbsoluteDate(entry.createdAt)],
+      ['Updated', formatAbsoluteDate(entry.updatedAt)],
+      [
+        template.primaryIsPassword ? 'Password changed' : `${template.primaryLabel} changed`,
+        !isPasskey && entry.passwordChangedAt && entry.passwordChangedAt !== entry.createdAt
+          ? formatAbsoluteDate(entry.passwordChangedAt)
+          : '',
+      ],
+      ['Last viewed', entry.lastViewedAt ? formatRelativeTime(entry.lastViewedAt) : ''],
+      ['Last copied', entry.lastCopiedAt ? formatRelativeTime(entry.lastCopiedAt) : ''],
+      [
+        isPasskey ? 'Last used' : 'Last autofilled',
+        entry.lastAutofilledAt ? formatRelativeTime(entry.lastAutofilledAt) : '',
+      ],
+    ] as [string, string][]
+  ).filter(([, value]) => !!value);
+
+  const primaryRow = (
+    <FieldRow
+      key="primary"
+      label={template.primaryLabel}
+      value={isCard && bundle ? formatCardNumber(bundle.secret) : bundle?.secret}
+      masked={!primaryRevealed}
+      revealed={primaryRevealed}
+      mono={kind === 'sshKey'}
+      multiline={template.primaryMultiline}
+      onToggleReveal={() => void toggleField(PRIMARY_KEY)}
+      onCopy={handleCopyPrimary}
+      copyLabel={`Copy ${template.primaryLabel.toLowerCase()}`}
+      disabled={isBusy}
+    />
+  );
+
+  const fieldRows = templateVisibleFields.map((f) => {
+    // Option fields (e.g. Wi-Fi security) are labels, not values worth copying.
+    const copyable = !template.fields.find((t) => t.key === f.key)?.options;
+    return (
+      <FieldRow
+        key={`field-${f.key}`}
+        label={f.label}
+        value={optionLabel(f.key, f.value)}
+        mono={MONO_FIELD_KEYS.has(f.key)}
+        onCopy={copyable ? () => copied(copyField(entry.id, f.key)) : undefined}
+      />
+    );
+  });
+
+  const renderSecretFieldRow = (key: string, keyPrefix: string) => {
+    const value = bundle?.secretFields.find((f) => f.key === key)?.value;
+    const fieldRevealed = !!bundle && !!shown[key];
+    const label = secretLabel(key);
+    return (
+      <FieldRow
+        key={`${keyPrefix}-${key}`}
+        label={label}
+        value={value}
+        masked={!fieldRevealed}
+        revealed={fieldRevealed}
+        onToggleReveal={() => void toggleField(key)}
+        onCopy={() => handleCopyField(key)}
+        copyLabel={`Copy ${label.toLowerCase()}`}
+        disabled={isBusy}
+      />
+    );
   };
 
   return (
     <View style={styles.screen}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <GlassSurface style={styles.card}>
-          <View style={styles.headerRow}>
-            <View style={styles.headerCopy}>
-              <Text style={styles.title}>{entry.label}</Text>
-              {entry.collection ? (
-                <Text style={styles.collectionBadge}>{entry.collection}</Text>
-              ) : null}
-              <Text style={styles.meta}>
-                Created {new Date(entry.createdAt).toLocaleDateString()}
-              </Text>
-              <Text style={styles.meta}>
-                Updated {new Date(entry.updatedAt).toLocaleDateString()}
-              </Text>
-            </View>
-            {entry.pinned ? <Text style={styles.pinBadge}>Pinned</Text> : null}
-          </View>
-
-          {entry.tags.length > 0 ? (
-            <View style={styles.tagRow}>
-              {entry.tags.map((tag) => (
-                <View key={tag} style={styles.tagChip}>
-                  <Text style={styles.tagText}>#{tag}</Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-
-          <View style={styles.secretBox}>
-            <Text style={styles.secretValue}>
-              {revealedSecret ?? 'Protected by device authentication'}
+        <View style={styles.hero}>
+          <Monogram label={entry.label} size={64} />
+          <View style={styles.heroCopy}>
+            <Text style={textStyles.title} accessibilityRole="header" selectable>
+              {entry.label}
             </Text>
-          </View>
-
-          {entry.notes ? <Text style={styles.notes}>{entry.notes}</Text> : null}
-
-          <View style={styles.primaryActions}>
-            <Pressable
-              style={styles.primaryButton}
-              onPress={handleReveal}
-              disabled={isBusy}
-            >
-              <Text style={styles.primaryButtonText}>
-                {revealedSecret ? 'Hide secret' : 'Reveal secret'}
+            <View style={styles.subtitleRow}>
+              <Ionicons
+                name={template.icon as React.ComponentProps<typeof Ionicons>['name']}
+                size={14}
+                color={colors.textMuted}
+              />
+              <Text style={styles.subtitle} numberOfLines={1}>
+                {subtitle}
               </Text>
-            </Pressable>
-
-            <Pressable
-              style={styles.secondaryButton}
-              onPress={handleCopy}
-              disabled={isBusy}
-            >
-              <Text style={styles.secondaryButtonText}>Copy</Text>
-            </Pressable>
-          </View>
-
-          {statusMessage ? (
-            <Pressable
-              style={[
-                styles.noticeCard,
-                statusMessage.tone === 'error' && styles.noticeCardError,
-                statusMessage.tone === 'success' && styles.noticeCardSuccess,
-                statusMessage.tone === 'info' && styles.noticeCardInfo,
-              ]}
-              onPress={clearStatusMessage}
-            >
-              <Text
-                style={[
-                  styles.noticeText,
-                  statusMessage.tone === 'error' && styles.noticeTextError,
-                  statusMessage.tone === 'success' && styles.noticeTextSuccess,
-                  statusMessage.tone === 'info' && styles.noticeTextInfo,
-                ]}
-              >
-                {statusMessage.text}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {isDeleteConfirmVisible ? (
-            <View style={styles.deleteConfirmCard}>
-              <Text style={styles.deleteConfirmTitle}>Delete this secret?</Text>
-              <Text style={styles.deleteConfirmText}>
-                It will be removed from the vault, and undo will stay available
-                for a few seconds after deletion.
-              </Text>
-              <View style={styles.deleteConfirmActions}>
-                <Pressable
-                  style={styles.deleteCancelButton}
-                  onPress={() => setIsDeleteConfirmVisible(false)}
-                  disabled={isBusy}
-                >
-                  <Text style={styles.deleteCancelText}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  style={styles.deleteConfirmButton}
-                  onPress={handleDeleteConfirm}
-                  disabled={isBusy}
-                >
-                  <Text style={styles.deleteConfirmButtonText}>Delete</Text>
-                </Pressable>
-              </View>
             </View>
+            {entry.tags.length > 0 || pinned ? (
+              <View style={styles.tagRow}>
+                {pinned ? (
+                  <FadeIn pop duration={motion.duration.short}>
+                    <View style={[styles.tagChip, styles.pinnedChip]} accessibilityLabel="Pinned to top of vault">
+                      <Ionicons name="pin" size={12} color={colors.accent} />
+                      <Text style={styles.pinnedText}>Pinned</Text>
+                    </View>
+                  </FadeIn>
+                ) : null}
+                {entry.tags.map((tag) => (
+                  <View key={tag} style={styles.tagChip}>
+                    <Text style={styles.tagText}>#{tag}</Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        {isPasskey ? (
+          <Section
+            title="Passkey"
+            footer={`Signs you in to ${passkeySite} without a password. Works through Android's sign-in sheet. The private key stays on this device and in your encrypted backups; it can't be shown or copied.`}
+          >
+            <ListRow
+              icon={passkeyApp ? 'phone-portrait-outline' : 'globe-outline'}
+              iconColor={colors.info}
+              title={passkeySite}
+              subtitle={passkeyApp ? 'Android app' : 'Website'}
+            />
+            {passkeyUser ? (
+              <ListRow icon="person-outline" title={passkeyUser} subtitle="Account" />
+            ) : null}
+          </Section>
+        ) : (
+        <Section separatorInset={layout.gutter}>
+          {template.showUsername && entry.username ? (
+            <FieldRow
+              key="username"
+              label="Username"
+              value={entry.username}
+              onCopy={handleCopyUsername}
+              copyLabel="Copy username"
+            />
           ) : null}
 
-          <View style={styles.secondaryActions}>
-            <Pressable
-              style={styles.secondaryActionButton}
-              onPress={handleEdit}
-              disabled={isBusy || isDeleteConfirmVisible}
-            >
-              <Text style={styles.secondaryActionText}>Edit</Text>
-            </Pressable>
+          {isCard ? primaryRow : null}
+          {fieldRows}
+          {/* A code-only login has no password; its 2FA code row follows. */}
+          {isCard || entry.codeOnly ? null : primaryRow}
 
-            <Pressable
-              style={styles.secondaryActionButton}
-              onPress={handlePinnedToggle}
-              disabled={isBusy || isDeleteConfirmVisible}
-            >
-              <Text style={styles.secondaryActionText}>
-                {entry.pinned ? 'Unpin' : 'Pin'}
-              </Text>
-            </Pressable>
+          {templateSecretKeyList.map((key) => renderSecretFieldRow(key, 'secret'))}
 
-            <Pressable
-              style={styles.destructiveButton}
-              onPress={handleDelete}
-              disabled={isBusy || isDeleteConfirmVisible}
-            >
-              <Text style={styles.destructiveText}>Delete</Text>
-            </Pressable>
-          </View>
-        </GlassSurface>
+          {entry.hasTotp ? (
+            totpParams ? (
+              <RevealedTotpRow
+                key="totp"
+                params={totpParams}
+                onCopy={handleCopyTotp}
+                onHide={() => void handleShowTotp()}
+                disabled={isBusy}
+              />
+            ) : (
+              <FieldRow
+                key="totp"
+                label="2FA code"
+                onPress={() => void handleShowTotp()}
+                pressLabel="Show 2FA code"
+                onToggleReveal={() => void handleShowTotp()}
+                revealed={false}
+                onCopy={handleCopyTotp}
+                copyLabel="Copy 2FA code"
+                disabled={isBusy}
+              >
+                <Text style={styles.showCode}>Show code</Text>
+              </FieldRow>
+            )
+          ) : null}
+        </Section>
+        )}
+
+        {!isPasskey && (customVisibleFields.length > 0 || customSecretKeyList.length > 0) ? (
+          <Section title="Custom fields" separatorInset={layout.gutter}>
+            {customVisibleFields.map((f) => (
+              <FieldRow
+                key={`custom-${f.key}`}
+                label={f.label || 'Custom field'}
+                value={f.value}
+                onCopy={() => copied(copyField(entry.id, f.key))}
+              />
+            ))}
+            {customSecretKeyList.map((key) => renderSecretFieldRow(key, 'custom-secret'))}
+          </Section>
+        ) : null}
+
+        {isWifi ? (
+          <Section>
+            {canJoinWifi ? (
+              <ListRow
+                icon="wifi-outline"
+                title="Join on this phone"
+                subtitle="Save this network to your Wi-Fi settings"
+                onPress={() => void handleJoin()}
+                disabled={isBusy}
+                accessibilityLabel="Join on this phone"
+              />
+            ) : null}
+            <ListRow
+              icon="qr-code-outline"
+              title="Share network"
+              subtitle={`Show a QR code, or send it with ${NEARBY_SHARE}`}
+              onPress={() => void handleShare()}
+              disabled={isBusy}
+              accessibilityLabel="Share network"
+            />
+          </Section>
+        ) : null}
+
+        {websites.length > 0 ? (
+          <Section title="Websites & apps">
+            {websites.map((site) => {
+              const app = isAppPackage(site);
+              return app ? (
+                <ListRow
+                  key={site}
+                  icon="phone-portrait-outline"
+                  iconColor={colors.info}
+                  title={site}
+                  subtitle="Android app"
+                  trailing={entry.appCerts?.[site] ? <VerifiedBadge /> : undefined}
+                />
+              ) : (
+                <ListRow
+                  key={site}
+                  icon="globe-outline"
+                  iconColor={colors.info}
+                  title={site}
+                  onPress={() => openSite(site)}
+                  chevron={false}
+                  trailing={<Ionicons name="open-outline" size={20} color={colors.textMuted} />}
+                  accessibilityLabel={`Open ${site}`}
+                  accessibilityHint="Opens the website in your browser"
+                />
+              );
+            })}
+          </Section>
+        ) : null}
+
+        {entry.notes ? (
+          <Section title="Notes" plain>
+            <Text style={styles.notes} selectable>
+              {entry.notes}
+            </Text>
+          </Section>
+        ) : null}
+
+        {historyCount > 0 ? (
+          <Section>
+            <ListRow
+              icon="time-outline"
+              iconColor={colors.textMuted}
+              title={`Password history (${historyCount})`}
+              subtitle={history ? undefined : 'Previous values, newest first'}
+              onPress={() => void handleHistory()}
+              loading={isHistoryLoading}
+              chevron={false}
+              trailing={
+                <Ionicons
+                  name={history ? 'chevron-up' : 'chevron-down'}
+                  size={18}
+                  color={colors.textFaint}
+                />
+              }
+              accessibilityLabel={`Password history, ${historyCount} items, ${history ? 'expanded' : 'collapsed'}`}
+            />
+            {/* Each old value is its own tile (M3 segmented group, no separators). */}
+            {history
+              ? history.length > 0
+                ? history.map((item, index) => (
+                    <PasswordHistoryRow
+                      key={`history-${item.replacedAt}-${index}`}
+                      item={item}
+                      index={index}
+                      onCopy={copyHistoryItem}
+                    />
+                  ))
+                : <PasswordHistoryEmpty key="history-empty" />
+              : null}
+          </Section>
+        ) : null}
+
+        <Section title="Activity" separatorInset={layout.gutter}>
+          {activity.map(([label, value]) => (
+            <ListRow key={label} title={label} value={value} />
+          ))}
+        </Section>
+
+        <Section>
+          <ListRow
+            icon="trash-outline"
+            title={`Delete ${KIND_NOUN[kind]}`}
+            destructive
+            onPress={confirmDelete}
+            chevron={false}
+            disabled={isBusy}
+            accessibilityLabel={`Delete ${KIND_NOUN[kind]}`}
+          />
+        </Section>
       </ScrollView>
+
+      <Sheet
+        visible={isShareVisible && isFocused && !sessionLocked && !!wifiPayload}
+        onClose={closeShare}
+        title="Scan to join"
+        subtitle={ssid}
+        footer={
+          <>
+            <Button
+              title="Share as image"
+              icon="share-outline"
+              onPress={() => void handleShareImage()}
+              loading={isBusy}
+              size="lg"
+              fullWidth
+              accessibilityHint={`Opens the share sheet for ${NEARBY_SHARE} or a message`}
+            />
+            <Button title="Done" variant="secondary" onPress={closeShare} fullWidth />
+          </>
+        }
+      >
+        <View style={styles.qrBox}>
+          {wifiPayload ? (
+            <QrCodeView value={wifiPayload} size={240} accessibilityLabel="Wi-Fi QR code" />
+          ) : null}
+          <Text style={styles.qrHint}>
+            Point the other phone’s camera at this code to join without typing the password.
+            Or share it as an image: anyone who gets the image can join this network.
+          </Text>
+        </View>
+      </Sheet>
+      {/* Thumb-zone primary action (M3 extended FAB) instead of a top-right header button. */}
+      <Fab
+        label="Edit"
+        icon="create-outline"
+        accessibilityLabel={`Edit ${KIND_NOUN[kind]}`}
+        onPress={() => {
+          if (!isBusy) headerActions.current.edit();
+        }}
+      />
     </View>
   );
 };
 
 export default SecretDetailScreen;
 
-const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-  },
+const useStyles = makeStyles(({ colors, textStyles }) => ({
+  screen: { flex: 1 },
   scrollContent: {
-    padding: 18,
-    paddingBottom: 40,
+    width: '100%',
+    maxWidth: layout.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: layout.gutter,
+    paddingTop: layout.gutter,
+    paddingBottom: 120,
   },
-  card: {
-    borderRadius: 28,
-    padding: 20,
-  },
-  headerRow: {
+  headerActions: { flexDirection: 'row', alignItems: 'center' },
+  hero: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    gap: 12,
-    marginBottom: 16,
-  },
-  headerCopy: {
-    flex: 1,
-  },
-  title: {
-    color: '#f7fbff',
-    fontSize: 28,
-    fontWeight: '800',
-    marginBottom: 8,
-  },
-  meta: {
-    color: '#9aa9c2',
-    fontSize: 12,
-    marginBottom: 4,
-  },
-  collectionBadge: {
-    alignSelf: 'flex-start',
-    color: '#16243a',
-    fontSize: 12,
-    fontWeight: '800',
-    backgroundColor: '#f7f2e8',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    marginBottom: 8,
-  },
-  pinBadge: {
-    color: '#1b2a03',
-    fontSize: 11,
-    fontWeight: '800',
-    backgroundColor: '#d5ff5f',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  tagRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginBottom: 16,
-  },
-  tagChip: {
-    backgroundColor: '#1a2638',
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderWidth: 1,
-    borderColor: '#2c3d5b',
-  },
-  tagText: {
-    color: '#b8c7de',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  secretBox: {
-    backgroundColor: '#0a1220',
-    borderRadius: 18,
-    paddingHorizontal: 14,
-    paddingVertical: 18,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: '#1c2a41',
-  },
-  secretValue: {
-    color: '#f6f7fb',
-    fontSize: 15,
-    lineHeight: 21,
-  },
-  notes: {
-    color: '#c0cbe0',
-    fontSize: 14,
-    lineHeight: 20,
-    marginBottom: 18,
-  },
-  noticeCard: {
-    backgroundColor: '#f7ead2',
-    borderRadius: 18,
-    padding: 14,
-    marginBottom: 12,
-  },
-  noticeCardError: {
-    backgroundColor: '#f7ead2',
-  },
-  noticeCardSuccess: {
-    backgroundColor: '#ddf5d7',
-  },
-  noticeCardInfo: {
-    backgroundColor: '#d9e8fb',
-  },
-  noticeText: {
-    color: '#724200',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  noticeTextError: {
-    color: '#724200',
-  },
-  noticeTextSuccess: {
-    color: '#23581e',
-  },
-  noticeTextInfo: {
-    color: '#1f4b78',
-  },
-  primaryActions: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 12,
-  },
-  primaryButton: {
-    flex: 1,
-    backgroundColor: '#d5ff5f',
-    paddingVertical: 14,
-    borderRadius: 18,
     alignItems: 'center',
+    gap: 16,
+    marginBottom: layout.sectionGap,
   },
-  primaryButtonText: {
-    color: '#1b2a03',
-    fontWeight: '800',
-    fontSize: 15,
+  heroCopy: { flex: 1, minWidth: 0, gap: 4 },
+  subtitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  subtitle: { ...textStyles.subhead, flexShrink: 1 },
+  tagRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 },
+  pinnedChip: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  pinnedText: { ...textStyles.labelSmall, color: colors.accent },
+  tagChip: {
+    backgroundColor: colors.surfaceRaised,
+    borderRadius: radii.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
   },
-  secondaryButton: {
-    backgroundColor: '#19263b',
-    paddingHorizontal: 18,
-    paddingVertical: 14,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: '#243754',
-  },
-  secondaryButtonText: {
-    color: '#dde7f6',
-    fontWeight: '800',
-    fontSize: 15,
-  },
-  secondaryActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10,
-  },
-  deleteConfirmCard: {
-    backgroundColor: '#251724',
-    borderRadius: 20,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#4a2738',
-    marginBottom: 12,
-  },
-  deleteConfirmTitle: {
-    color: '#ffe7ec',
-    fontSize: 16,
-    fontWeight: '800',
-    marginBottom: 6,
-  },
-  deleteConfirmText: {
-    color: '#f4bcc8',
-    fontSize: 13,
-    lineHeight: 18,
-    marginBottom: 14,
-  },
-  deleteConfirmActions: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  deleteCancelButton: {
-    backgroundColor: '#19263b',
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderWidth: 1,
-    borderColor: '#243754',
-  },
-  deleteCancelText: {
-    color: '#dde7f6',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-  deleteConfirmButton: {
-    backgroundColor: '#ffb3c1',
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-  },
-  deleteConfirmButtonText: {
-    color: '#3d1020',
-    fontWeight: '800',
-    fontSize: 14,
-  },
-  secondaryActionButton: {
-    backgroundColor: '#19263b',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#243754',
-  },
-  secondaryActionText: {
-    color: '#dde7f6',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-  destructiveButton: {
-    backgroundColor: '#251724',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 16,
-  },
-  destructiveText: {
-    color: '#ff8ea1',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-});
+  tagText: { ...textStyles.labelSmall },
+  showCode: { ...textStyles.body, fontWeight: '600', color: colors.accent },
+  notes: { ...textStyles.body, color: colors.textSoft },
+  qrBox: { alignItems: 'center', gap: 16, paddingVertical: 8 },
+  qrHint: { ...textStyles.footnote, textAlign: 'center' },
+}));

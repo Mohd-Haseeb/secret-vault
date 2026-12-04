@@ -1,580 +1,998 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
-  Pressable,
+  Platform,
   ScrollView,
+  SectionList,
+  SectionListRenderItemInfo,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { RootStackParamList } from '../../App';
-import GlassSurface from '../components/GlassSurface';
-import { SecretSummary, SortMode } from '../types';
-import { useVault } from '../vault/VaultProvider';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import FadeIn from '../components/app/FadeIn';
+import IndexRecoveryCard from '../components/app/IndexRecoveryCard';
+import KindFilter from '../components/app/KindFilter';
+import NewEntryMenu from '../components/app/NewEntryMenu';
+import IconButton from '../components/IconButton';
+import { Button, EmptyState, Fab, haptics, ListRow, Section, Sheet, useConfirm } from '../components/ui';
+import { animateNextLayout } from '../components/ui/motion';
+import BatchOrganizeSheet from '../components/vault/BatchOrganizeSheet';
+import BatchSelectionBar from '../components/vault/BatchSelectionBar';
+import CodesList from '../components/vault/CodesList';
+import EntryRow from '../components/vault/EntryRow';
+import {
+  ActiveFilter,
+  ActiveFilterChips,
+  DEFAULT_SORT,
+  FilterPanel,
+  SelectGroup,
+  SelectRow,
+  sortLabel,
+} from '../components/vault/FilterControls';
+import {
+  collator,
+  comparators,
+  filterEntries,
+  ListFilterCache,
+  ListSortMode,
+  parseSearchQuery,
+  selectCodeEntries,
+} from '../components/vault/listLogic';
+import QuickActionsSheet from '../components/vault/QuickActionsSheet';
+import SearchField from '../components/vault/SearchField';
+import VaultBanners, { BACKUP_NUDGE_SNOOZE_MS, useVaultBannerState } from '../components/vault/VaultBanners';
+import VaultModeSwitch, { VaultMode } from '../components/vault/VaultModeSwitch';
+import { chunk, SIDEBAR_WIDTH, useResponsiveLayout } from '../layout/responsive';
+import { RootStackParamList } from '../navigation/types';
+import { getUiFlag, getUiNumber, setUiFlag, setUiNumber } from '../storage/uiPrefs';
+import { layout as metrics } from '../theme';
+import { makeStyles, useTheme } from '../theming';
+import { EntryKind, SecretDraft, SecretSummary } from '../types';
+import { ENTRY_KIND_FILTER_ORDER, ENTRY_TEMPLATES, resolveEntryKind } from '../vault/templates';
+import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'VaultList'>;
+type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
-const sortModes: { value: SortMode; label: string }[] = [
-  { value: 'updated', label: 'Updated' },
-  { value: 'alphabetical', label: 'A-Z' },
-  { value: 'created', label: 'Created' },
-];
+type ListSection = { key: string; title: string; count: number; data: SecretSummary[][] };
 
-const comparators: Record<SortMode, (a: SecretSummary, b: SecretSummary) => number> = {
-  alphabetical: (a, b) => a.label.localeCompare(b.label),
-  created: (a, b) => b.createdAt.localeCompare(a.createdAt),
-  updated: (a, b) => b.updatedAt.localeCompare(a.updatedAt),
-};
+/** FAB height plus its margins; the list pads its end by this so the last row is reachable. */
+const FAB_CLEARANCE = 112;
+/** How far the FAB / batch bar lifts while the Undo banner is showing. */
+const UNDO_LIFT = 76;
+/** Above this many rows LayoutAnimation over the list costs more than it adds (Android). */
+const MAX_ANIMATED_ROWS = 60;
 
-type EntryRowProps = {
-  entry: SecretSummary;
-  showPinBadge?: boolean;
+type GridRowProps = {
+  row: SecretSummary[];
+  columns: number;
+  selectionMode: boolean;
+  selectedIds: ReadonlySet<string>;
   onOpen: (id: string) => void;
+  onCopy: (id: string) => void;
+  onLongPress: (id: string) => void;
+  onToggleSelect: (id: string) => void;
 };
 
-const EntryRow = React.memo(function EntryRow({
-  entry,
-  showPinBadge,
-  onOpen,
-}: EntryRowProps) {
+const GridRow = React.memo(
+  function GridRow({
+    row,
+    columns,
+    selectionMode,
+    selectedIds,
+    onOpen,
+    onCopy,
+    onLongPress,
+    onToggleSelect,
+  }: GridRowProps) {
+    const styles = useStyles();
+    return (
+      <View style={styles.gridRow}>
+        {row.map((entry) => (
+          <View key={entry.id} style={styles.gridCell}>
+            <EntryRow
+              entry={entry}
+              variant="card"
+              selectionMode={selectionMode}
+              selected={selectionMode ? selectedIds.has(entry.id) : false}
+              onOpen={onOpen}
+              onCopy={onCopy}
+              onLongPress={onLongPress}
+              onToggleSelect={onToggleSelect}
+            />
+          </View>
+        ))}
+        {Array.from({ length: columns - row.length }, (_, index) => (
+          <View key={`spacer-${index}`} style={styles.gridCell} />
+        ))}
+      </View>
+    );
+  },
+  (prev, next) =>
+    prev.columns === next.columns &&
+    prev.selectionMode === next.selectionMode &&
+    (!next.selectionMode || prev.selectedIds === next.selectedIds) &&
+    prev.onOpen === next.onOpen &&
+    prev.onCopy === next.onCopy &&
+    prev.onLongPress === next.onLongPress &&
+    prev.onToggleSelect === next.onToggleSelect &&
+    prev.row.length === next.row.length &&
+    prev.row.every((entry, index) => entry === next.row[index]),
+);
+
+const SectionHeader = React.memo(function SectionHeader({ title, count }: { title: string; count: number }) {
+  const { textStyles } = useTheme();
+  const styles = useStyles();
   return (
-    <Pressable onPress={() => onOpen(entry.id)}>
-      <GlassSurface style={styles.rowCard}>
-        <View style={styles.rowHeader}>
-          <Text style={styles.rowTitle}>{entry.label}</Text>
-          {showPinBadge ? <Text style={styles.pinBadge}>Pinned</Text> : null}
-        </View>
-        {entry.collection ? (
-          <Text style={styles.rowCollection}>{entry.collection}</Text>
-        ) : null}
-        {entry.tags.length > 0 ? (
-          <Text style={styles.rowTags}>
-            {entry.tags.map((tag) => `#${tag}`).join('  ')}
-          </Text>
-        ) : null}
-        <Text style={styles.rowMeta}>
-          Updated {new Date(entry.updatedAt).toLocaleDateString()}
-        </Text>
-      </GlassSurface>
-    </Pressable>
+    <View
+      style={styles.sectionHeader}
+      accessible
+      accessibilityRole="header"
+      accessibilityLabel={`${title}, ${count} ${count === 1 ? 'item' : 'items'}`}
+    >
+      <Text style={textStyles.sectionHeader}>{title}</Text>
+      <Text style={styles.sectionCount}>{count}</Text>
+    </View>
   );
 });
 
-const VaultListScreen: React.FC<Props> = ({ navigation }) => {
-  const { entries, statusMessage, clearStatusMessage } = useVault();
+const aggregateKeys = new WeakMap<SecretSummary, string>();
+
+/** What the kind / tag / folder aggregates read from an entry (entries are immutable, so cached). */
+function aggregateKeyOf(entry: SecretSummary): string {
+  let key = aggregateKeys.get(entry);
+  if (key === undefined) {
+    key = `${resolveEntryKind(entry)}\u0001${entry.collection ?? ''}\u0001${entry.tags.join('\u0002')}`;
+    aggregateKeys.set(entry, key);
+  }
+  return key;
+}
+
+const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
+  const { colors } = useTheme();
+  const styles = useStyles();
+  const confirm = useConfirm();
+  const { copySecret, copyTotpCode, lockNow, retryLoad, batchDeleteEntries } = useVaultActions();
+  const entries = useVaultState((s) => s.entries);
+  const isLoading = useVaultState((s) => s.isLoading);
+  const loadError = useVaultState((s) => s.loadError);
+  const sessionLocked = useVaultState((s) => s.sessionLocked);
+  const lockVersion = useVaultState((s) => s.lockVersion);
+  const canLock = useVaultState((s) => s.supportsRuntimeDeviceAuth);
+  const hasPendingUndo = useVaultState((s) => s.hasPendingUndo);
+
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredQuery = useDeferredValue(searchQuery);
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [activeCollection, setActiveCollection] = useState<string | null>(null);
-  const [sortMode, setSortMode] = useState<SortMode>('updated');
+  const [activeKind, setActiveKind] = useState<EntryKind | null>(null);
+  const [sortMode, setSortMode] = useState<ListSortMode>(DEFAULT_SORT);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [quickActionsId, setQuickActionsId] = useState<string | null>(null);
+
+  // Multi-select batch mode state.
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchOrganizeOpen, setBatchOrganizeOpen] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
+  /** Passwords (the vault list) or the 2FA codes view; remembered between launches. */
+  const [mode, setModeState] = useState<VaultMode>('passwords');
+  const codesMode = mode === 'codes';
+
+  const exitSelection = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setBatchOrganizeOpen(false);
+  }, []);
+
+  const setMode = useCallback(
+    (next: VaultMode) => {
+      if (next === 'codes') exitSelection();
+      setModeState(next);
+      void setUiFlag('vaultShowsCodes', next === 'codes');
+    },
+    [exitSelection],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void getUiFlag('vaultShowsCodes').then((codes) => {
+      if (!cancelled && codes) setModeState('codes');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Exit selection mode when the vault locks.
+  useEffect(() => {
+    exitSelection();
+  }, [lockVersion, exitSelection]);
+
+  // Keep selectedIds pruned to entries still present in the active vault.
+  useEffect(() => {
+    if (!selectionMode) return;
+    if (entries.length === 0) {
+      exitSelection();
+      return;
+    }
+    const valid = new Set(entries.map((e) => e.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!valid.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      return new Set(Array.from(prev).filter((id) => valid.has(id)));
+    });
+  }, [entries, selectionMode, exitSelection]);
+
+  const [nudgeDismissed, setNudgeDismissed] = useState<boolean | null>(null);
+  const [backupSnoozedUntil, setBackupSnoozedUntil] = useState<number | null>(null);
+  const searchRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const responsive = useResponsiveLayout();
+  const columns = responsive.entryColumns;
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      void getUiFlag('autofillNudgeDismissed').then((value) => {
+        if (!cancelled) setNudgeDismissed(value);
+      });
+      void getUiNumber('backupNudgeSnoozedUntil').then((value) => {
+        if (!cancelled) setBackupSnoozedUntil(value);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, []),
+  );
+
+  const openNew = useCallback(() => setMenuOpen(true), []);
+  const pickKind = useCallback(
+    (kind: EntryKind) => {
+      setMenuOpen(false);
+      navigation.navigate('SecretEditor', { kind });
+    },
+    [navigation],
+  );
+
+  const focusSearch = route.params?.focusSearch;
+  const [searchFocusPending, setSearchFocusPending] = useState(false);
+  useEffect(() => {
+    if (!focusSearch) return;
+    setSearchFocusPending(true);
+    navigation.setParams({ focusSearch: undefined });
+  }, [focusSearch, navigation]);
+  useEffect(() => {
+    if (!searchFocusPending || isLoading || sessionLocked) return;
+    const timer = setTimeout(() => {
+      searchRef.current?.focus();
+      setSearchFocusPending(false);
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [searchFocusPending, isLoading, sessionLocked]);
+
+  const useSearchBar = Platform.OS === 'android' && !responsive.isExpanded;
+  const insets = useSafeAreaInsets();
+
+  const lockVault = useCallback(() => {
+    haptics.light();
+    lockNow();
+  }, [lockNow]);
+
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      headerShown: !useSearchBar,
+      title: codesMode ? '2FA codes' : 'Vault',
+      headerLeft: () => <VaultModeSwitch mode={mode} onChange={setMode} />,
+      headerRight: () => (
+        <View style={styles.headerActions}>
+          {canLock ? (
+            <IconButton name="lock-closed-outline" label="Lock now" onPress={lockVault} color={colors.text} />
+          ) : null}
+          <IconButton
+            name="settings-outline"
+            label="Settings"
+            onPress={() => navigation.navigate('Settings')}
+            color={colors.text}
+          />
+        </View>
+      ),
+    });
+  }, [navigation, useSearchBar, canLock, lockVault, codesMode, mode, setMode, colors.text, styles]);
+
+  // ---- derived data -------------------------------------------------------
+
+  const entriesById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
+  const hasAnyCodes = useMemo(() => entries.some((entry) => entry.hasTotp), [entries]);
+  const codeEntries = useMemo(
+    () => (codesMode ? selectCodeEntries(entries, deferredQuery) : []),
+    [codesMode, entries, deferredQuery],
+  );
+
+  const aggregateSignature = useMemo(() => entries.map(aggregateKeyOf).join('\n'), [entries]);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  const kindCounts = useMemo(() => {
+    const counts = new Map<EntryKind, number>();
+    for (const entry of entriesRef.current) {
+      const kind = resolveEntryKind(entry);
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    }
+    return ENTRY_KIND_FILTER_ORDER.filter((kind) => counts.has(kind)).map((kind) => ({
+      kind,
+      count: counts.get(kind) ?? 0,
+    }));
+  }, [aggregateSignature]);
 
   const allTags = useMemo(
-    () =>
-      Array.from(new Set(entries.flatMap((entry) => entry.tags))).sort((left, right) =>
-        left.localeCompare(right),
-      ),
-    [entries],
-  );
-  const allCollections = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          entries
-            .map((entry) => entry.collection)
-            .filter((value): value is string => Boolean(value)),
-        ),
-      ).sort((left, right) => left.localeCompare(right)),
-    [entries],
+    () => Array.from(new Set(entriesRef.current.flatMap((entry) => entry.tags))).sort(collator.compare),
+    [aggregateSignature],
   );
 
-  const filteredEntries = useMemo(() => {
-    const normalizedQuery = searchQuery.trim().toLowerCase();
+  const folders = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of entriesRef.current) {
+      if (entry.collection) counts.set(entry.collection, (counts.get(entry.collection) ?? 0) + 1);
+    }
+    return Array.from(counts, ([name, count]) => ({ name, count })).sort((a, b) =>
+      collator.compare(a.name, b.name),
+    );
+  }, [aggregateSignature]);
 
-    return entries.filter((entry) => {
-      const matchesTag = !activeTag || entry.tags.includes(activeTag);
-      const matchesCollection =
-        !activeCollection || entry.collection === activeCollection;
-      const searchableText = [entry.label, entry.notes ?? '', entry.tags.join(' ')]
-        .join(' ')
-        .toLowerCase();
-      const matchesQuery =
-        normalizedQuery.length === 0 || searchableText.includes(normalizedQuery);
+  const kind = activeKind && kindCounts.some((k) => k.kind === activeKind) ? activeKind : null;
+  const tag = activeTag && allTags.includes(activeTag) ? activeTag : null;
+  const collection =
+    activeCollection && folders.some((f) => f.name === activeCollection) ? activeCollection : null;
 
-      return matchesTag && matchesCollection && matchesQuery;
-    });
-  }, [activeCollection, activeTag, entries, searchQuery]);
+  const filterCount = (collection ? 1 : 0) + (tag ? 1 : 0) + (sortMode !== DEFAULT_SORT ? 1 : 0);
+  const isFiltering = !!kind || !!tag || !!collection;
+  const trimmedQuery = deferredQuery.trim();
+  const isSearching = searchQuery.trim().length > 0;
 
-  const { pinnedEntries, otherEntries } = useMemo(() => {
-    const sorted = [...filteredEntries].sort(comparators[sortMode]);
-    return {
-      pinnedEntries: sorted.filter((entry) => entry.pinned),
-      otherEntries: sorted.filter((entry) => !entry.pinned),
-    };
-  }, [filteredEntries, sortMode]);
+  const filterCacheRef = useRef<ListFilterCache | null>(null);
+  const { filteredEntries, searchRanks } = useMemo(() => {
+    const result = filterEntries(
+      entries,
+      { kind, tag, collection },
+      parseSearchQuery(trimmedQuery),
+      filterCacheRef.current,
+    );
+    filterCacheRef.current = result;
+    return { filteredEntries: result.matches, searchRanks: result.ranks };
+  }, [collection, kind, tag, trimmedQuery, entries]);
+
+  const sections = useMemo<ListSection[]>(() => {
+    const compare = comparators[sortMode];
+    const sorted = [...filteredEntries].sort(
+      searchRanks.size > 0
+        ? (a, b) => (searchRanks.get(a.id) ?? 0) - (searchRanks.get(b.id) ?? 0) || compare(a, b)
+        : compare,
+    );
+    const pinned = sorted.filter((entry) => entry.pinned);
+    const others = sorted.filter((entry) => !entry.pinned);
+    const result: ListSection[] = [];
+    if (pinned.length > 0) {
+      result.push({ key: 'pinned', title: 'Pinned', count: pinned.length, data: chunk(pinned, columns) });
+    }
+    if (others.length > 0) {
+      result.push({ key: 'all', title: 'All items', count: others.length, data: chunk(others, columns) });
+    }
+    return result;
+  }, [columns, filteredEntries, searchRanks, sortMode]);
+
+  const visibleEntryIds = useMemo(() => filteredEntries.map((e) => e.id), [filteredEntries]);
+  const allVisibleSelected =
+    visibleEntryIds.length > 0 && visibleEntryIds.every((id) => selectedIds.has(id));
+  const selectedIdList = useMemo(() => Array.from(selectedIds), [selectedIds]);
+
+  // ---- actions --------------------------------------------------------------
 
   const openEntry = useCallback(
     (secretID: string) => navigation.navigate('SecretDetail', { secretID }),
     [navigation],
   );
+  const entriesByIdRef = useRef(entriesById);
+  entriesByIdRef.current = entriesById;
+  const copyEntry = useCallback(
+    (id: string) => {
+      const copy = entriesByIdRef.current.get(id)?.codeOnly ? copyTotpCode : copySecret;
+      void copy(id).then((ok) => {
+        if (ok) haptics.success();
+      });
+    },
+    [copySecret, copyTotpCode],
+  );
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const startSelection = useCallback((id: string) => {
+    setSelectionMode(true);
+    setSelectedIds(new Set([id]));
+  }, []);
+  const toggleSelectAll = useCallback(() => {
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleEntryIds));
+    }
+  }, [allVisibleSelected, visibleEntryIds]);
+
+  const confirmBatchDelete = useCallback(() => {
+    if (selectedIdList.length === 0 || batchDeleting) return;
+    const count = selectedIdList.length;
+    haptics.warning();
+    confirm({
+      title: count === 1 ? 'Delete 1 entry?' : `Delete ${count} entries?`,
+      message:
+        count === 1
+          ? 'It will be moved to Recently deleted for 30 days.'
+          : `${count} items will be moved to Recently deleted for 30 days.`,
+      confirmText: 'Delete',
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setBatchDeleting(true);
+          try {
+            const moved = await batchDeleteEntries(selectedIdList);
+            if (moved > 0) {
+              haptics.warning();
+              exitSelection();
+            }
+          } finally {
+            setBatchDeleting(false);
+          }
+        })();
+      },
+    });
+  }, [batchDeleteEntries, batchDeleting, confirm, exitSelection, selectedIdList]);
+
+  const scanCode = useCallback(() => navigation.navigate('TotpScan'), [navigation]);
+  const enterCodeKey = useCallback(
+    () => navigation.navigate('SecretEditor', { kind: 'login', totpManual: true }),
+    [navigation],
+  );
+  const clearSearch = useCallback(() => setSearchQuery(''), []);
+  const openQuickActions = useCallback((id: string) => {
+    haptics.light();
+    setQuickActionsId(id);
+  }, []);
+  const closeQuickActions = useCallback(() => setQuickActionsId(null), []);
+  const editDraft = useCallback(
+    (draft: SecretDraft) => navigation.navigate('SecretEditor', { draft }),
+    [navigation],
+  );
+  const showWifiQr = useCallback(
+    (secretID: string) => navigation.navigate('SecretDetail', { secretID, showWifiQr: true }),
+    [navigation],
+  );
+  const openRestore = useCallback(
+    () => navigation.navigate('Backup', { section: 'restore' }),
+    [navigation],
+  );
+  const openBackup = useCallback(
+    (section?: 'restore' | 'check') => navigation.navigate('Backup', section ? { section } : undefined),
+    [navigation],
+  );
+  const openSettings = useCallback(() => navigation.navigate('Settings'), [navigation]);
+
+  const resetFilters = useCallback(() => {
+    setActiveTag(null);
+    setActiveCollection(null);
+    setSortMode(DEFAULT_SORT);
+  }, []);
+  const clearSearchAndFilters = useCallback(() => {
+    resetFilters();
+    setActiveKind(null);
+    setSearchQuery('');
+  }, [resetFilters]);
+
+  const openFilters = useCallback(() => {
+    haptics.light();
+    setFiltersOpen(true);
+  }, []);
+
+  const dismissNudge = useCallback(() => {
+    setNudgeDismissed(true);
+    void setUiFlag('autofillNudgeDismissed', true);
+  }, []);
+
+  const snoozeBackupNudge = useCallback(() => {
+    const until = Date.now() + BACKUP_NUDGE_SNOOZE_MS;
+    setBackupSnoozedUntil(until);
+    void setUiNumber('backupNudgeSnoozedUntil', until);
+  }, []);
+
+  const activeFilters = useMemo<ActiveFilter[]>(() => {
+    const list: ActiveFilter[] = [];
+    if (collection) {
+      list.push({ key: 'folder', label: collection, onRemove: () => setActiveCollection(null) });
+    }
+    if (tag) list.push({ key: 'tag', label: `#${tag}`, onRemove: () => setActiveTag(null) });
+    if (sortMode !== DEFAULT_SORT) {
+      list.push({
+        key: 'sort',
+        label: `Sort: ${sortLabel(sortMode)}`,
+        onRemove: () => setSortMode(DEFAULT_SORT),
+      });
+    }
+    return list;
+  }, [collection, sortMode, tag]);
+
+  // ---- list rendering -------------------------------------------------------
+
+  const renderItem = useCallback(
+    ({ item, index, section }: SectionListRenderItemInfo<SecretSummary[], ListSection>) =>
+      columns === 1 ? (
+        <EntryRow
+          entry={item[0]}
+          variant="grouped"
+          isFirst={index === 0}
+          isLast={index === section.data.length - 1}
+          selectionMode={selectionMode}
+          selected={selectionMode ? selectedIds.has(item[0].id) : false}
+          onOpen={openEntry}
+          onCopy={copyEntry}
+          onLongPress={openQuickActions}
+          onToggleSelect={toggleSelect}
+        />
+      ) : (
+        <GridRow
+          row={item}
+          columns={columns}
+          selectionMode={selectionMode}
+          selectedIds={selectedIds}
+          onOpen={openEntry}
+          onCopy={copyEntry}
+          onLongPress={openQuickActions}
+          onToggleSelect={toggleSelect}
+        />
+      ),
+    [columns, copyEntry, openEntry, openQuickActions, selectedIds, selectionMode, toggleSelect],
+  );
+  const renderSectionHeader = useCallback(
+    ({ section }: { section: ListSection }) => <SectionHeader title={section.title} count={section.count} />,
+    [],
+  );
+  const keyExtractor = useCallback((item: SecretSummary[]) => item[0].id, []);
+
+  // ---- pieces -----------------------------------------------------------------
+
+  const isEmptyVault = !isLoading && entries.length === 0;
+  const canNudge = entries.length > 0 && !isSearching && !isFiltering && !selectionMode;
+  const { hasBanner } = useVaultBannerState(canNudge, nudgeDismissed, backupSnoozedUntil);
+
+  const nudge = (
+    <VaultBanners
+      canNudge={canNudge}
+      nudgeDismissed={nudgeDismissed}
+      backupSnoozedUntil={backupSnoozedUntil}
+      onDismissAutofill={dismissNudge}
+      onSnoozeBackup={snoozeBackupNudge}
+      onOpenBackup={openBackup}
+      onOpenSettings={openSettings}
+      style={styles.nudge}
+    />
+  );
+
+  const layoutSignature = useMemo(
+    () =>
+      sections.map((s) => `${s.key}:${s.data.map((r) => r.map((e) => e.id).join('+')).join(',')}`).join('|') +
+      `#${hasBanner ? 1 : 0}`,
+    [sections, hasBanner],
+  );
+  const rowCount = sections.reduce((sum, s) => sum + s.data.length, 0);
+  const lastSignature = useRef<string | null>(null);
+  if (lastSignature.current !== layoutSignature) {
+    if (lastSignature.current !== null && !isLoading && !isSearching && rowCount <= MAX_ANIMATED_ROWS) {
+      animateNextLayout('list');
+    }
+    lastSignature.current = layoutSignature;
+  }
+
+  const noResults = (
+    <EmptyState
+      icon="search-outline"
+      title="No matches"
+      body={
+        trimmedQuery
+          ? `Nothing matches "${trimmedQuery}"${isFiltering ? ' with the current filters' : ''}.`
+          : 'Nothing matches the current filters.'
+      }
+    >
+      <Button title="Clear search and filters" variant="secondary" onPress={clearSearchAndFilters} />
+    </EmptyState>
+  );
+
+  const filterPanel = (
+    <FilterPanel
+      sortMode={sortMode}
+      onSortChange={setSortMode}
+      folders={folders}
+      activeFolder={collection}
+      onFolderChange={setActiveCollection}
+      tags={allTags}
+      activeTag={tag}
+      onTagChange={setActiveTag}
+      onReset={resetFilters}
+      canReset={filterCount > 0}
+    />
+  );
+
+  const listEndPadding = (selectionMode ? 24 : FAB_CLEARANCE) + (hasPendingUndo ? UNDO_LIFT : 0);
+
+  const list = (header: React.ReactElement | null, contentStyle: object) => (
+    <SectionList<SecretSummary[], ListSection>
+      style={styles.flex}
+      contentContainerStyle={[contentStyle, { paddingBottom: listEndPadding }]}
+      sections={sections}
+      renderItem={renderItem}
+      renderSectionHeader={renderSectionHeader}
+      keyExtractor={keyExtractor}
+      stickySectionHeadersEnabled={false}
+      ListHeaderComponent={header ?? undefined}
+      ListEmptyComponent={isLoading ? undefined : noResults}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+      contentInsetAdjustmentBehavior="automatic"
+      initialNumToRender={14}
+      windowSize={9}
+      removeClippedSubviews={Platform.OS === 'android'}
+    />
+  );
+
+  const overlays = (
+    <>
+      <NewEntryMenu visible={menuOpen} onClose={() => setMenuOpen(false)} onPick={pickKind} />
+      <Sheet
+        visible={filtersOpen}
+        onClose={() => setFiltersOpen(false)}
+        title="Filters"
+        footer={<Button title="Done" variant="secondary" onPress={() => setFiltersOpen(false)} />}
+      >
+        {filterPanel}
+      </Sheet>
+      <QuickActionsSheet
+        entry={quickActionsId ? (entriesById.get(quickActionsId) ?? null) : null}
+        onClose={closeQuickActions}
+        onEdit={editDraft}
+        onSelectMultiple={startSelection}
+        onShowWifiQr={showWifiQr}
+      />
+      <BatchOrganizeSheet
+        visible={batchOrganizeOpen && selectionMode && !sessionLocked}
+        selectedIds={selectedIdList}
+        folders={folders}
+        allTags={allTags}
+        onClose={() => setBatchOrganizeOpen(false)}
+        onApplied={exitSelection}
+      />
+    </>
+  );
+
+  const bottomControls = isLoading ? null : codesMode ? (
+    hasAnyCodes ? (
+      <Fab
+        label="Add code"
+        icon="qr-code-outline"
+        accessibilityLabel="Add a 2FA code"
+        onPress={scanCode}
+        bottomOffset={hasPendingUndo ? UNDO_LIFT : 0}
+      />
+    ) : null
+  ) : isEmptyVault ? null : selectionMode ? (
+    <BatchSelectionBar
+      selectedCount={selectedIds.size}
+      allSelected={allVisibleSelected}
+      busy={batchDeleting}
+      bottomOffset={hasPendingUndo ? UNDO_LIFT : 0}
+      onToggleSelectAll={toggleSelectAll}
+      onMove={() => setBatchOrganizeOpen(true)}
+      onDelete={confirmBatchDelete}
+      onDone={exitSelection}
+    />
+  ) : (
+    <Fab label="New" accessibilityLabel="New entry" onPress={openNew} bottomOffset={hasPendingUndo ? UNDO_LIFT : 0} />
+  );
+
+  const searchPlaceholder = codesMode ? 'Search 2FA codes' : 'Search vault';
+  const codesList = (header: React.ReactElement | null, contentStyle: object) => (
+    <CodesList
+      entries={codeEntries}
+      hasAnyCodes={hasAnyCodes}
+      query={deferredQuery}
+      header={header}
+      contentStyle={contentStyle}
+      endPadding={listEndPadding}
+      onOpen={openEntry}
+      onLongPress={openQuickActions}
+      onScan={scanCode}
+      onEnterKey={enterCodeKey}
+      onClearSearch={clearSearch}
+    />
+  );
+
+  if (isLoading && entries.length === 0) {
+    return <View style={styles.flex} />;
+  }
+
+  const topBar = useSearchBar ? (
+    <View style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
+      <SearchField
+        ref={searchRef}
+        variant="bar"
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        placeholder={searchPlaceholder}
+        leading={<VaultModeSwitch mode={mode} onChange={setMode} />}
+        trailing={
+          <>
+            {canLock ? (
+              <IconButton name="lock-closed-outline" label="Lock now" onPress={lockVault} color={colors.textSoft} />
+            ) : null}
+            <IconButton
+              name="settings-outline"
+              label="Settings"
+              onPress={() => navigation.navigate('Settings')}
+              color={colors.textSoft}
+            />
+          </>
+        }
+      />
+    </View>
+  ) : null;
+
+  if (loadError && !isLoading) {
+    return (
+      <FadeIn style={styles.flex}>
+        {topBar}
+        <ScrollView
+          contentContainerStyle={styles.emptyContent}
+          contentInsetAdjustmentBehavior="automatic"
+        >
+          <EmptyState icon="alert-circle-outline" title="Couldn’t open your vault" body={loadError}>
+            <Button title="Try again" icon="refresh" size="lg" onPress={() => void retryLoad()} />
+            <IndexRecoveryCard />
+          </EmptyState>
+        </ScrollView>
+        {overlays}
+      </FadeIn>
+    );
+  }
+
+  if (isEmptyVault && !codesMode) {
+    return (
+      <FadeIn style={styles.flex}>
+        {topBar}
+        <ScrollView
+          contentContainerStyle={styles.emptyContent}
+          contentInsetAdjustmentBehavior="automatic"
+        >
+          <EmptyState
+            icon="shield-checkmark-outline"
+            title="Your vault is empty"
+            body="Add your first login. Everything stays on this device. Nothing is uploaded."
+          >
+            <Button
+              title="Add a login"
+              icon="add"
+              size="lg"
+              onPress={() => navigation.navigate('SecretEditor', { kind: 'login' })}
+            />
+            <Button
+              title="Import from another app"
+              variant="secondary"
+              icon="download-outline"
+              onPress={() => navigation.navigate('Import')}
+            />
+            <Button
+              title="Restore from a backup"
+              variant="secondary"
+              icon="cloud-download-outline"
+              onPress={openRestore}
+            />
+            <Button title="Add another type of item" variant="tertiary" onPress={openNew} />
+          </EmptyState>
+        </ScrollView>
+        {overlays}
+      </FadeIn>
+    );
+  }
+
+  if (responsive.isExpanded) {
+    return (
+      <FadeIn style={styles.flex}>
+        <View style={[styles.splitLayout, { maxWidth: responsive.pageMaxWidth }]}>
+          <ScrollView
+            style={styles.sidebar}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.sidebarContent}
+          >
+            <SearchField
+              ref={searchRef}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder={searchPlaceholder}
+            />
+
+            {codesMode ? null : (
+              <>
+                <View style={styles.sidebarGroup}>
+                  <Text style={styles.sidebarTitle} accessibilityRole="header">
+                    Types
+                  </Text>
+                  <SelectGroup>
+                    <SelectRow
+                      label="All items"
+                      icon="albums-outline"
+                      count={entries.length}
+                      selected={!kind}
+                      onPress={() => setActiveKind(null)}
+                    />
+                    {kindCounts.map(({ kind: k, count }) => (
+                      <SelectRow
+                        key={k}
+                        label={ENTRY_TEMPLATES[k].title}
+                        icon={ENTRY_TEMPLATES[k].icon as IconName}
+                        count={count}
+                        selected={kind === k}
+                        onPress={() => setActiveKind(kind === k ? null : k)}
+                      />
+                    ))}
+                  </SelectGroup>
+                </View>
+
+                {filterPanel}
+              </>
+            )}
+
+            <Section title="Tools" style={styles.sidebarTools}>
+              <ListRow
+                title="Password health"
+                icon="pulse-outline"
+                onPress={() => navigation.navigate('PasswordHealth')}
+              />
+              <ListRow
+                title="Backup & restore"
+                icon="cloud-download-outline"
+                onPress={() => navigation.navigate('Backup')}
+              />
+            </Section>
+          </ScrollView>
+          {codesMode ? codesList(null, styles.mainPaneContent) : list(hasBanner ? nudge : null, styles.mainPaneContent)}
+        </View>
+        {bottomControls}
+        {overlays}
+      </FadeIn>
+    );
+  }
+
+  if (codesMode) {
+    const codesHeader = useSearchBar ? null : (
+      <View style={styles.toolbar}>
+        <SearchField
+          ref={searchRef}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          placeholder={searchPlaceholder}
+        />
+      </View>
+    );
+    return (
+      <FadeIn style={styles.flex}>
+        {topBar}
+        {codesList(codesHeader, [
+          styles.compactContent,
+          responsive.isWide && { maxWidth: responsive.readableMaxWidth },
+        ])}
+        {bottomControls}
+        {overlays}
+      </FadeIn>
+    );
+  }
+
+  const header = (
+    <View style={styles.toolbar}>
+      {useSearchBar ? null : (
+        <SearchField ref={searchRef} value={searchQuery} onChangeText={setSearchQuery} />
+      )}
+      <KindFilter
+        kinds={kindCounts}
+        total={entries.length}
+        active={kind}
+        onChange={setActiveKind}
+        filterCount={filterCount}
+        onOpenFilters={openFilters}
+      />
+      <ActiveFilterChips filters={activeFilters} />
+      {hasBanner ? nudge : null}
+    </View>
+  );
 
   return (
-    <View style={styles.screen}>
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={styles.scrollContent}
-      >
-        <GlassSurface style={styles.hero}>
-          <Text style={styles.subtitle}>
-            Browse your secrets, pin the important ones, and keep the editor out
-            of the way until you need it.
-          </Text>
-          <View style={styles.heroActions}>
-            <Pressable
-              style={styles.addButton}
-              onPress={() => navigation.navigate('SecretEditor')}
-            >
-              <Text style={styles.addButtonText}>Add secret</Text>
-            </Pressable>
-            <Pressable
-              style={styles.settingsButton}
-              onPress={() => navigation.navigate('Settings')}
-            >
-              <Text style={styles.settingsButtonText}>Settings</Text>
-            </Pressable>
-          </View>
-        </GlassSurface>
-
-        <View style={styles.toolbar}>
-          <TextInput
-            style={styles.searchInput}
-            clearButtonMode="while-editing"
-            placeholder="Search labels, notes, and tags"
-            placeholderTextColor="#7f90aa"
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.sortRow}
-          >
-            {sortModes.map((mode) => (
-              <Pressable
-                key={mode.value}
-                style={[
-                  styles.sortChip,
-                  sortMode === mode.value && styles.sortChipActive,
-                ]}
-                onPress={() => setSortMode(mode.value)}
-              >
-                <Text
-                  style={[
-                    styles.sortChipText,
-                    sortMode === mode.value && styles.sortChipTextActive,
-                  ]}
-                >
-                  {mode.label}
-                </Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-
-          {allTags.length > 0 ? (
-            <View style={styles.filterRow}>
-              <Pressable
-                style={[
-                  styles.filterChip,
-                  !activeTag && styles.filterChipActive,
-                ]}
-                onPress={() => setActiveTag(null)}
-              >
-                <Text
-                  style={[
-                    styles.filterChipText,
-                    !activeTag && styles.filterChipTextActive,
-                  ]}
-                >
-                  All
-                </Text>
-              </Pressable>
-
-              {allTags.map((tag) => (
-                <Pressable
-                  key={tag}
-                  style={[
-                    styles.filterChip,
-                    activeTag === tag && styles.filterChipActive,
-                  ]}
-                  onPress={() =>
-                    setActiveTag((current) => (current === tag ? null : tag))
-                  }
-                >
-                  <Text
-                    style={[
-                      styles.filterChipText,
-                      activeTag === tag && styles.filterChipTextActive,
-                    ]}
-                  >
-                    #{tag}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-
-          {allCollections.length > 0 ? (
-            <View style={styles.collectionRow}>
-              <Pressable
-                style={[
-                  styles.collectionChip,
-                  !activeCollection && styles.collectionChipActive,
-                ]}
-                onPress={() => setActiveCollection(null)}
-              >
-                <Text
-                  style={[
-                    styles.collectionChipText,
-                    !activeCollection && styles.collectionChipTextActive,
-                  ]}
-                >
-                  All folders
-                </Text>
-              </Pressable>
-
-              {allCollections.map((collection) => (
-                <Pressable
-                  key={collection}
-                  style={[
-                    styles.collectionChip,
-                    activeCollection === collection &&
-                      styles.collectionChipActive,
-                  ]}
-                  onPress={() =>
-                    setActiveCollection((current) =>
-                      current === collection ? null : collection,
-                    )
-                  }
-                >
-                  <Text
-                    style={[
-                      styles.collectionChipText,
-                      activeCollection === collection &&
-                        styles.collectionChipTextActive,
-                    ]}
-                  >
-                    {collection}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-        </View>
-
-        {statusMessage ? (
-          <Pressable
-            style={[
-              styles.noticeCard,
-              statusMessage.tone === 'error' && styles.noticeCardError,
-              statusMessage.tone === 'success' && styles.noticeCardSuccess,
-              statusMessage.tone === 'info' && styles.noticeCardInfo,
-            ]}
-            onPress={clearStatusMessage}
-          >
-            <Text
-              style={[
-                styles.noticeText,
-                statusMessage.tone === 'error' && styles.noticeTextError,
-                statusMessage.tone === 'success' && styles.noticeTextSuccess,
-                statusMessage.tone === 'info' && styles.noticeTextInfo,
-              ]}
-            >
-              {statusMessage.text}
-            </Text>
-          </Pressable>
-        ) : null}
-
-        {entries.length === 0 ? (
-          <GlassSurface style={styles.emptyState}>
-            <Text style={styles.emptyTitle}>Vault is empty</Text>
-            <Text style={styles.emptySubtitle}>
-              Add your first secret to start building the vault.
-            </Text>
-          </GlassSurface>
-        ) : filteredEntries.length === 0 ? (
-          <GlassSurface style={styles.emptyState}>
-            <Text style={styles.emptyTitle}>No matching secrets</Text>
-            <Text style={styles.emptySubtitle}>
-              Adjust the search text or active tag to widen the results.
-            </Text>
-          </GlassSurface>
-        ) : (
-          <View style={styles.listSections}>
-            {pinnedEntries.length > 0 ? (
-              <View style={styles.section}>
-                <Text style={styles.sectionTitle}>Pinned</Text>
-                {pinnedEntries.map((entry) => (
-                  <EntryRow
-                    key={entry.id}
-                    entry={entry}
-                    showPinBadge
-                    onOpen={openEntry}
-                  />
-                ))}
-              </View>
-            ) : null}
-
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>All secrets</Text>
-              {otherEntries.map((entry) => (
-                <EntryRow key={entry.id} entry={entry} onOpen={openEntry} />
-              ))}
-            </View>
-          </View>
-        )}
-      </ScrollView>
-    </View>
+    <FadeIn style={styles.flex}>
+      {topBar}
+      {list(header, [
+        styles.compactContent,
+        responsive.isWide && { maxWidth: responsive.readableMaxWidth },
+      ])}
+      {bottomControls}
+      {overlays}
+    </FadeIn>
   );
 };
 
 export default VaultListScreen;
 
-const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-  },
-  scrollContent: {
-    padding: 18,
-    paddingBottom: 40,
-  },
-  hero: {
-    borderRadius: 28,
-    padding: 22,
-    marginBottom: 18,
-  },
-  subtitle: {
-    color: '#adc1db',
-    fontSize: 15,
-    lineHeight: 22,
-    marginBottom: 18,
-  },
-  addButton: {
-    alignSelf: 'flex-start',
-    backgroundColor: '#d5ff5f',
-    borderRadius: 999,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-  },
-  addButtonText: {
-    color: '#1b2a03',
-    fontWeight: '800',
-    fontSize: 14,
-  },
-  heroActions: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  settingsButton: {
-    alignSelf: 'flex-start',
-    backgroundColor: '#19263b',
-    borderRadius: 999,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderWidth: 1,
-    borderColor: '#243754',
-  },
-  settingsButtonText: {
-    color: '#dde7f6',
-    fontWeight: '800',
-    fontSize: 14,
-  },
-  toolbar: {
-    marginBottom: 16,
-  },
-  searchInput: {
-    backgroundColor: 'rgba(16, 24, 38, 0.6)',
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: '#22324d',
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    fontSize: 15,
-    color: '#eff5ff',
-  },
-  sortRow: {
-    gap: 8,
-    paddingTop: 12,
+const useStyles = makeStyles(({ colors, textStyles }) => ({
+  flex: { flex: 1 },
+  headerActions: { flexDirection: 'row', alignItems: 'center' },
+  topBar: {
+    paddingHorizontal: metrics.gutter,
     paddingBottom: 4,
+    backgroundColor: colors.background,
   },
-  sortChip: {
-    backgroundColor: '#101826',
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: '#22324d',
+  compactContent: {
+    width: '100%',
+    alignSelf: 'center',
+    paddingHorizontal: metrics.gutter,
+    paddingTop: 12,
   },
-  sortChipActive: {
-    backgroundColor: '#f7f2e8',
-    borderColor: '#f7f2e8',
+  emptyContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    width: '100%',
+    maxWidth: metrics.maxContentWidth,
+    alignSelf: 'center',
+    padding: metrics.gutter,
   },
-  sortChipText: {
-    color: '#d2ddef',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  sortChipTextActive: {
-    color: '#152335',
-  },
-  filterRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 12,
-  },
-  collectionRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 12,
-  },
-  filterChip: {
-    backgroundColor: '#101826',
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: '#22324d',
-  },
-  filterChipActive: {
-    backgroundColor: '#d5ff5f',
-    borderColor: '#d5ff5f',
-  },
-  filterChipText: {
-    color: '#d2ddef',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  filterChipTextActive: {
-    color: '#1b2a03',
-  },
-  collectionChip: {
-    backgroundColor: '#152335',
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: '#28405f',
-  },
-  collectionChipActive: {
-    backgroundColor: '#f7f2e8',
-    borderColor: '#f7f2e8',
-  },
-  collectionChipText: {
-    color: '#d7e1ef',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  collectionChipTextActive: {
-    color: '#152335',
-  },
-  noticeCard: {
-    backgroundColor: '#f7ead2',
-    borderRadius: 18,
-    padding: 14,
-    marginBottom: 16,
-  },
-  noticeCardError: {
-    backgroundColor: '#f7ead2',
-  },
-  noticeCardSuccess: {
-    backgroundColor: '#ddf5d7',
-  },
-  noticeCardInfo: {
-    backgroundColor: '#d9e8fb',
-  },
-  noticeText: {
-    color: '#724200',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  noticeTextError: {
-    color: '#724200',
-  },
-  noticeTextSuccess: {
-    color: '#23581e',
-  },
-  noticeTextInfo: {
-    color: '#1f4b78',
-  },
-  emptyState: {
-    borderRadius: 24,
-    padding: 20,
-  },
-  emptyTitle: {
-    color: '#f7fbff',
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 6,
-  },
-  emptySubtitle: {
-    color: '#a7b7cf',
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  listSections: {
-    gap: 18,
-  },
-  section: {
-    gap: 10,
-  },
-  sectionTitle: {
-    color: '#f7fbff',
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  rowCard: {
-    borderRadius: 22,
-    padding: 16,
-  },
-  rowHeader: {
+  toolbar: { gap: 8, marginBottom: 4 },
+  nudge: { marginTop: 4 },
+  sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
+    gap: 8,
+    paddingHorizontal: 4,
+    marginTop: 20,
     marginBottom: 8,
   },
-  rowTitle: {
-    color: '#f6f7fb',
-    fontSize: 17,
-    fontWeight: '700',
-    flex: 1,
+  sectionCount: { ...textStyles.caption, color: colors.textFaint },
+  splitLayout: { flex: 1, width: '100%', alignSelf: 'center', flexDirection: 'row' },
+  sidebar: {
+    width: SIDEBAR_WIDTH,
+    flexGrow: 0,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    borderRightColor: colors.borderSubtle,
   },
-  pinBadge: {
-    color: '#1b2a03',
-    fontSize: 11,
-    fontWeight: '800',
-    backgroundColor: '#d5ff5f',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  rowTags: {
-    color: '#b8c7de',
-    fontSize: 13,
-    lineHeight: 18,
-    marginBottom: 8,
-  },
-  rowCollection: {
-    color: '#f4d58a',
-    fontSize: 12,
-    fontWeight: '700',
-    marginBottom: 8,
-  },
-  rowMeta: {
-    color: '#9aa9c2',
-    fontSize: 12,
-  },
-});
+  sidebarContent: { padding: metrics.gutter, paddingBottom: 40, gap: 20 },
+  sidebarGroup: { gap: 10 },
+  sidebarTitle: { ...textStyles.sectionHeader, paddingHorizontal: 4 },
+  sidebarTools: { marginBottom: 0 },
+  mainPaneContent: { paddingHorizontal: 24, paddingTop: 12 },
+  gridRow: { flexDirection: 'row', gap: 12, marginBottom: 12 },
+  gridCell: { flex: 1, minWidth: 0 },
+}));

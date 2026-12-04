@@ -1,3 +1,5 @@
+// First: local diagnostic log hooks (src/diagnostics), before anything else can throw.
+import './src/diagnostics/autoInstall';
 import { registerRootComponent } from 'expo';
 
 import App from './App';
