@@ -1,0 +1,97 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
+import React, { useEffect, useRef, useState } from 'react';
+import { AccessibilityInfo, Animated, Pressable, Text } from 'react-native';
+import { radii } from '../theme';
+import type { ThemeColors } from '../theme';
+import { makeStyles, useTheme } from '../theming';
+import { StatusMessage } from '../types';
+import { useVaultActions, useVaultState } from '../vault/VaultProvider';
+import GlassSurface from './GlassSurface';
+import { dur, motion, useReducedMotion } from './ui/motion';
+
+function toneStyleFor(colors: ThemeColors) {
+  return {
+  success: { fg: colors.success, icon: 'checkmark-circle' },
+  error: { fg: colors.error, icon: 'alert-circle' },
+  info: { fg: colors.info, icon: 'information-circle' },
+  } as const;
+}
+
+const StatusToast: React.FC = () => {
+  const { colors } = useTheme();
+  const styles = useStyles();
+  const { clearStatusMessage } = useVaultActions();
+  const statusMessage = useVaultState((s) => s.statusMessage);
+  const [shown, setShown] = useState<StatusMessage | null>(statusMessage);
+  const progress = useRef(new Animated.Value(0)).current;
+  const reduced = useReducedMotion();
+
+  useEffect(() => {
+    if (statusMessage) {
+      setShown(statusMessage);
+      // The only announcement on both platforms (no live region below, or
+      // TalkBack would read every toast twice).
+      AccessibilityInfo.announceForAccessibility(statusMessage.text);
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: dur(motion.duration.medium, reduced),
+        easing: motion.easing.decelerate,
+        useNativeDriver: true,
+      }).start();
+      const timer = setTimeout(
+        clearStatusMessage,
+        statusMessage.tone === 'error' ? 6000 : 3500,
+      );
+      return () => clearTimeout(timer);
+    }
+    Animated.timing(progress, {
+      toValue: 0,
+      duration: dur(motion.duration.exit, reduced),
+      easing: motion.easing.accelerate,
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished) setShown(null);
+    });
+    return undefined;
+  }, [statusMessage, clearStatusMessage, progress, reduced]);
+
+  if (!shown) return null;
+  const tone = toneStyleFor(colors)[shown.tone];
+
+  return (
+    <Animated.View
+      style={{
+        opacity: progress,
+        transform: [
+          { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [-motion.offset, 0] }) },
+        ],
+      }}
+    >
+      <Pressable
+        onPress={clearStatusMessage}
+        accessibilityRole="alert"
+        accessibilityLabel={shown.text}
+        accessibilityHint="Tap to dismiss"
+      >
+        <GlassSurface solid style={styles.toast} tintColor={colors.glassTint}>
+          <Ionicons name={tone.icon} size={20} color={tone.fg} />
+          <Text style={[styles.text, { color: colors.text }]}>{shown.text}</Text>
+        </GlassSurface>
+      </Pressable>
+    </Animated.View>
+  );
+};
+
+export default StatusToast;
+
+const useStyles = makeStyles(({ textStyles }) => ({
+  toast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderRadius: radii.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  text: { ...textStyles.callout, flex: 1, fontWeight: '600' },
+}));

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One autofill dropdown suggestion: app icon (so users see it comes from Secret Vault),
+     then title and subtitle. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:layout_width="match_parent"
+  android:layout_height="wrap_content"
+  android:orientation="horizontal"
+  android:gravity="center_vertical"
+  android:minHeight="48dp"
+  android:paddingStart="12dp"
+  android:paddingEnd="12dp"
+  android:paddingTop="8dp"
+  android:paddingBottom="8dp">
+  <ImageView
+    android:id="@+id/vault_autofill_icon"
+    android:layout_width="28dp"
+    android:layout_height="28dp"
+    android:layout_marginEnd="12dp"
+    android:importantForAccessibility="no"
+    android:scaleType="fitCenter" />
+  <LinearLayout
+    android:layout_width="0dp"
+    android:layout_height="wrap_content"
+    android:layout_weight="1"
+    android:orientation="vertical">
+    <TextView
+      android:id="@+id/vault_autofill_title"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:textSize="16sp"
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:ellipsize="end"
+      android:textColor="?android:attr/textColorPrimary" />
+    <TextView
+      android:id="@+id/vault_autofill_subtitle"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:textSize="13sp"
+      android:maxLines="1"
+      android:ellipsize="end"
+      android:textColor="?android:attr/textColorSecondary" />
+  </LinearLayout>
+</LinearLayout>

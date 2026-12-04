@@ -9,7 +9,9 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - No backend
 - No user accounts
 - No cloud sync
-- No import/export yet
+- Data leaves the app only as password-encrypted backup files (manual, or automatic to a folder
+  the user picks) or what the user hands to the OS (Wi-Fi join, share sheet); other apps'
+  exports can be imported once (see Security model)
 
 ## Current architecture
 
@@ -30,8 +32,68 @@ This repository is a local-only secret manager mobile app built with Expo, React
   - per-secret value storage in `expo-secure-store`
 - `src/storage/settingsStorage.ts`
   - persisted app settings via local storage
+- `src/layout/responsive.ts`
+  - window size classes (compact < 600, medium 600–839, expanded >= 840)
+  - drives tablet / Android desktop-windowing layouts; based on window size, not device
+- `plugins/withDesktopWindowing.js`
+  - declares density/fontScale config changes so text survives desktop-mode display moves
+- `plugins/withReleaseSigning.js`
+  - adds Android release signing on every prebuild (credentials from `~/.gradle/gradle.properties`)
+- `plugins/withReleaseNoNetwork.js`
+  - writes `android/app/src/release/AndroidManifest.xml` removing `INTERNET` and
+    `SYSTEM_ALERT_WINDOW` from release builds (release APK, Play bundle, dev-variant APK);
+    debug builds keep them for Metro
+- `plugins/withNativeDebugSymbols.js`
+  - native debug symbols (`SYMBOL_TABLE`) in release builds, for Play Console crash traces
+- `plugins/withModernDialogs.js`
+  - Material 3 theme for Android `Alert` dialogs (use `Alert.alert` for confirmations)
+- `plugins/withIosWifiJoin.js`
+  - Hotspot Configuration entitlement, only with `IOS_WIFI_JOIN=1`
+- `modules/vault-autofill/`
+  - local Expo module. Android: `AutofillService` (fill, save prompt, inline keyboard
+    suggestions, 2FA fill), auth activity, encrypted native store, Quick Settings tile,
+    launcher shortcuts, sensitive clipboard, native PBKDF2. iOS: sensitive clipboard,
+    native PBKDF2, and the credential-store bridge (only active with `IOS_AUTOFILL=1`)
+  - `index.ts` is the JS API; every function no-ops safely on web, Expo Go and Jest
+- `targets/autofill/` + `plugins/withIosAutofill.js`
+  - iOS AutoFill Credential Provider extension (built only with `IOS_AUTOFILL=1`)
+- `src/vault/templates.ts`
+  - entry kinds (login, card, wifi, apiKey, note, secret) and their fields
+- `src/import/`
+  - CSV parser (`csv.ts`), format detection + mapping (`formats.ts`), duplicate/label planning
+    (`plan.ts`); pure functions, used lazily by `VaultProvider.previewImport/commitImport`
+- `src/onboarding/`, `src/screens/onboarding/`
+  - first-run flow (`Onboarding` route). `OnboardingGate` opens it after unlock when the
+    `onboardingCompleted` uiPrefs flag is unset and the vault is empty (`logic.ts`); existing
+    users are marked complete silently. Settings → About → "Show welcome again" reruns it
+- `src/diagnostics/`
+  - local, scrubbed error log (global handler, unhandled rejections, console.error/warn),
+    installed first in `index.ts`; shared only via Settings → About (see Security model)
+- `src/vault/totp.ts`, `src/vault/health.ts`, `src/backup/`
+  - 2FA codes, password health, encrypted backup format
+- `src/navigation/`
+  - route types and `secretvault://` deep links
+- `src/vault/contract.ts`
+  - `VaultState` and `VaultActions`, the shapes screens code against
+  - components read state with `useVaultState(selector)` (re-renders only when the selected
+    slice changes; `src/vault/store.ts`) and actions with `useVaultActions()` (stable).
+    `useVault()` returns both but re-renders on every change; keep it out of screens
+- `src/storage/vaultStorage.ts` caches the parsed metadata index in memory (it is the only
+  writer); bulk secret reads use `mapWithConcurrency` from `src/utils/async.ts`
+- `src/theme.ts`
+  - light and dark palettes (same tokens), text styles per scheme, spacing, radius, layout
+- `src/theming.tsx`
+  - `ThemeProvider` (Settings → Appearance: System/Light/Dark, AsyncStorage `ui.appearance`,
+    applied with `Appearance.setColorScheme`), `useTheme()`, `makeStyles()`, `ForcedTheme`.
+    Components never import colours from `theme.ts`; see `docs/DESIGN.md`
+- `src/components/ui/`
+  - design-system primitives (Section, ListRow, Button, TextField, Sheet, ...); see
+    `docs/DESIGN.md` before changing UI
+- `scripts/build-android.sh`
+  - local Android builds (`dev` variant, signed `release` APK, Play `bundle`)
 - `src/screens/VaultListScreen.tsx`
   - main vault browsing screen
+  - sidebar + entry grid on expanded windows
   - search, sort, tag filter, collection filter
 - `src/screens/SecretDetailScreen.tsx`
   - reveal, copy, edit, pin, delete
@@ -45,8 +107,252 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - Secret values are stored locally in `expo-secure-store`
 - Metadata is stored locally as app-managed index data
 - Reveal-related actions can require device auth depending on settings and runtime support
-- Clipboard auto-clear is supported
+- Clipboard auto-clear is supported. On Android the native copy also schedules an
+  AlarmManager backstop so the clear survives process death; only the deadline is stored,
+  never the text or a hash. Android hides the clipboard from background apps, so a clear that
+  runs in the background can't check the clip is still ours and clears blind
 - Screenshot blocking is wired with `expo-screen-capture`
+- The vault starts locked on cold start when device auth is available, and locks again after
+  leaving the foreground per the lock timeout (measured by timestamps, not JS timers)
+
+### Autofill (Android): an explicit, opt-in change to the model
+
+When the user turns on Settings → Autofill, login entries (those with a username or
+websites) are **copied** into a second on-device store owned by the native autofill module:
+
+- encrypted with a non-exportable Android Keystore AES-256-GCM key
+- metadata (label, username, websites) and passwords encrypted separately, so matching never
+  decrypts passwords
+- every fill requires device auth (biometric or screen lock), regardless of the in-app
+  "require auth on reveal" setting; devices without a screen lock can't use autofill
+- code-only logins are mirrored with an empty password and `hasPassword: false` in the native
+  index: offered for 2FA fields only, never in password fills, the "Search Secret Vault…" picker
+  or the Credential Manager password list. They are not mirrored to iOS
+- matching is exact-domain-or-subdomain for websites and exact package name for apps; when a
+  non-browser app reports a web domain (embedded WebView), the prompt names that app too
+- `websites` mixes domains and package names untyped; each value is classified with
+  `isAppPackage` (`src/components/entry/sites.ts`, ported to Kotlin in `CredentialMatcher.kt` and
+  to Swift; keep the lists identical) and any `appCerts` key is always an app. Web requests match
+  only domain values, app requests only app values: an app id never matches a web domain
+- the domain matched is the one of the frame holding the password (or 2FA) field, never a
+  parent page's; a field outside any frame falls back to the page's domain only in a known
+  browser (`StructureParser.KNOWN_BROWSERS`), and only when it reports exactly one domain. In
+  other apps such a field is native and is matched by package
+- "Search Secret Vault…" lists matching logins first and asks before filling a login into a
+  site/app it isn't saved for
+- app matching is bound to the app's signing certificate ("verified apps"): choosing an app in
+  the editor ("Choose an app", installed launcher apps via a `<queries>` launcher intent, no
+  QUERY_ALL_PACKAGES) stores the SHA-256 (base64url) of its current signers in the entry's
+  optional `appCerts` metadata (package -> hashes), mirrored into the native encrypted metadata.
+  A fill into an app with stored certs is offered only if the app's current signers (or a
+  signing-lineage ancestor) still match; a mismatch is never filled, even from "Search Secret
+  Vault…". Legacy entries (package name only) get a one-time "Remember this app?" dialog after
+  device auth; accepting stores the cert natively and queues an event that JS consumes
+  (`consumeVerifiedAppEvents`, applied with the usage events). TOFU caveat: the first cert seen
+  is trusted, so a sideloaded impostor installed before the real app is accepted at that
+  moment; the Credential Manager sign-in sheet enforces stored certs but has no remember
+  dialog. Web-domain matching is unchanged. `appCerts` is optional and additive in metadata and
+  backups (invalid values dropped on restore)
+- turning autofill off wipes the native store and its key, and a native "enabled" flag
+  (`setAutofillOptions({ enabled })`) makes the service offer and capture nothing even while
+  Android still has it selected; if the wipe fails (`clear()` rejects), the switch stays on
+- the native "enabled" flag defaults to off (fails closed on a fresh install or lost prefs); JS
+  sends it on every load and `replaceAll` turns it on
+- corruption handling is granular and only on proof (`AutofillStore.kt`): a bad per-entry blob
+  (GCM tag, unparsable) drops only that entry; a corrupt credential index drops the credentials
+  (JS re-mirrors them) but keeps passkeys and pending saves; the Keystore key is deleted only
+  when the key itself is proven unusable (e.g. `KeyPermanentlyInvalidatedException`). Never on
+  a transient Keystore error (`UnrecoverableKeyException` alone is not proof), and never
+  discard unsynced passkeys without that proof
+- fill and sign-in activities finish when recreated (process death) and re-check the enabled
+  flag; device auth is never carried over to a recreated activity
+- a client-supplied `clientDataHash` is honoured only from a privileged browser on the
+  allowlist; for apps the provider builds clientDataJSON itself
+
+Keep these properties when changing autofill code. Still no network access anywhere.
+
+Chrome 135+ only forwards forms to Android autofill services when the user turns on Chrome →
+Settings → Autofill services → "Autofill using another service". The module reads that state
+from Chrome's `AutofillThirdPartyModeContentProvider` (`autofill.browsers`) and deep-links to
+it; Settings shows it as a setup step. "Use a different autofill service" opens Android's
+picker (Android 14+: Passwords, passkeys & autofill) so users can go back to Google.
+
+Suggestions carry the app's launcher icon (`VaultBrandIcon.kt`, by resource id): dropdown rows,
+keyboard chips (`BlendMode.DST` so the keyboard's tint doesn't blank it) and sign-in sheet
+entries, so users can see where a suggestion comes from. The Quick Settings tile keeps its
+monochrome lock.
+
+The save prompt ("Save to Secret Vault?") stores captured logins encrypted in the same native
+store as *pending saves* until the user accepts or dismisses them in the app.
+
+### iOS autofill (opt-in build flag)
+
+With `IOS_AUTOFILL=1`, login entries are mirrored into a keychain access group shared with
+the Credential Provider extension (`WhenUnlockedThisDeviceOnly`), and identities are
+registered with `ASCredentialIdentityStore`. Every fill requires device auth. Off by default
+until the extension's provisioning profile exists.
+
+- the shared group is per variant (`$(AppIdentifierPrefix)<bundle id>.shared`, so the dev
+  variant uses `….dev.shared`) and is NOT the app's default group, which stays first so
+  `expo-secure-store` items are out of the extension's reach (`sharedKeychainGroup()` in
+  `plugins/withIosAutofill.js`)
+- each login is two keychain items (metadata; password + TOTP): the extension lists from
+  metadata only and reads the password after device auth
+- picking a login not saved for the site from "All logins" asks "Fill anyway?" first
+- while the app's Autofill switch is off (`setOptions({ enabled: false })`) the extension
+  offers and fills nothing and QuickType suggestions are removed
+- same classification rule as Android: app ids never match web domains
+
+### Passkeys (Android 14+): an explicit change to the model
+
+Secret Vault is a Credential Manager provider (`docs/PASSKEYS.md`): passkeys (ES256) and saved
+passwords appear in Android's sign-in sheet. Governed by the same Autofill switch; every use
+requires device auth. No network, no Digital Asset Links fetch.
+
+- Passkeys are vault entries of kind `passkey` (`src/vault/passkeys.ts`). The PKCS#8 private key
+  is the secret value (`secret.<id>`); rp, user, credential id, user handle and the binding
+  (browser `origin`, or `appPackage` + `appCertSha256`) are non-secret metadata `fields`
+- Binding: an app-created passkey works only in that package with that signing cert; a
+  browser-created one only in privileged browsers on the bundled allowlist
+- **Threat-model change: the keys are software keys, exportable on purpose.** They are copied
+  from the native store into `expo-secure-store` and into manual and automatic encrypted
+  backups, so a passkey is as exposed as a password. It is never shown, copied, put in
+  history or included in password health; `revealSecret` and friends refuse passkey entries
+- Passkeys can't be created in the editor; edits are limited to label, folder, tags, notes, pin
+- **Sync-before-wipe rule.** Native -> vault (`getUnsyncedPasskeys` -> one `saveSecretEntries`
+  batch -> `markPasskeysSynced`, deduped by credential id) runs on load, foreground and unlock
+  while autofill is on. It MUST run (and succeed) before any `clearAutofillCredentials()`,
+  because clear() wipes native passkeys. If it fails, autofill stays on and the user is told.
+  Vault -> native (`upsertNativePasskeys`) runs when autofill is turned on, after backup
+  restore and on undo-delete; `removeNativePasskey` on delete
+  Deleting a passkey first stores a non-secret tombstone (native id + credential id, AsyncStorage
+  `local-secret-vault.passkeyTombstones`, capped) so a failed native removal can't be undone by
+  the next sync: the sync skips and confirms tombstoned passkeys and retries their removal;
+  undo-delete clears the tombstone. `deleteSecretEntry` updates the index before deleting values
+  (a crash leaves orphan keys, never a listed entry without its value); a passkey without its key
+  is left out of backups
+
+### Encrypted backup: an explicit change to the model
+
+Backup & restore writes ONE file containing every secret (values, template fields, 2FA
+secrets, password history), encrypted with a user-chosen password:
+
+- PBKDF2-HMAC-SHA256, 600,000 iterations, random 16-byte salt (native on Android/iOS,
+  `@noble/hashes` fallback), then AES-256-GCM via `expo-crypto` with AAD
+  `secret-vault-backup:v1`; format is self-describing JSON (`src/backup/`)
+- export requires device auth whenever the device has a screen lock (without one there is
+  nothing to prompt with); minimum backup password length is 10
+- export reads every value strictly and creates no file if any entry can't be read
+- the app never uploads it; the user shares/stores the file. A forgotten backup password
+  cannot be recovered
+- this is the second high-value artifact the old "deferred import/export" note warned about,
+  so keep the warning UX in `BackupScreen` and never add cloud backups casually (automatic
+  local-folder backups exist, see below)
+
+### Automatic backups: an explicit, user-requested change to the model
+
+Settings `autoBackupEnabled` (default false for existing users; onboarding turns it on for new
+installs, `AUTO_BACKUP_ENABLED_FOR_NEW_USERS`). Backups are written to a folder the user picks:
+
+- **Trade-off, called out in the UI**: unlike manual export, an automatic backup reads EVERY
+  secret WITHOUT a device-auth prompt, and a key derived from the backup password is stored on
+  the device (`expo-secure-store`, key `local-secret-vault.autoBackupKey`; JSON of
+  `{key, salt, iterations}`). The password itself is never stored. Setting/changing the
+  password does require device auth (when a screen lock exists). Backup files can't be read
+  without the password, but the stored key lets the app (or anything with app-level access to
+  the device) write backups, and lets someone who gets at the key decrypt them.
+- Format: byte-compatible v1 files. The KDF runs ONCE at setup (PBKDF2-SHA256, 600k, random
+  16-byte salt); every backup re-uses that key + salt with a fresh random IV and the same
+  AES-256-GCM/AAD (`encryptBackupWithKey` in `src/backup/backupCrypto.ts`). Restore uses the
+  normal flow with the backup password. Changing the password creates a new salt/key; older
+  files keep their old password.
+- Content: identical to manual export, strict reads (`src/vault/backupRead.ts`); if any entry
+  can't be read NO file is written and an error status is recorded. An empty vault writes nothing.
+- Folder: Android uses the Storage Access Framework (`expo-file-system/legacy`
+  `StorageAccessFramework`); the grant is persisted by the library
+  (`takePersistableUriPermission`). If it is lost, the status error asks to choose the folder
+  again. iOS has no picker: files go to `Documents/Backups` (`UIFileSharingEnabled` +
+  `LSSupportsOpeningDocumentsInPlace` in app.json make it visible in Files; this exposes the
+  whole app Documents folder, so never store other data there). The user may pick a
+  cloud-synced folder; the app itself never touches the network.
+- Names `SecretVault-auto-YYYY-MM-DD-HHmm.svbackup` (local time); the newest 5 are kept, only
+  files matching that name (or written by the app and tracked) are ever deleted.
+- Scheduling (`src/vault/autoBackupController.ts`): any data change (save, delete, undo,
+  restore/import, pending-save apply; deletes count immediately, not after the undo window;
+  NOT pins or last viewed/copied) marks the vault dirty and starts a 45 s debounce; going to
+  the background backs up at once when dirty; on open/unlock a dirty vault backs up at once if
+  the last success is over 24 h old. Never while the vault is locked, never two at once. A
+  failure keeps the vault dirty, with no retry loop.
+- Status (no secrets) lives in AsyncStorage `local-secret-vault.autoBackupStatus`
+  (`src/storage/autoBackupStorage.ts`) and in `VaultState.autoBackup`. Turning off deletes the key.
+- Keep the warning UX in `AutoBackupSection` and don't make this cloud-aware.
+
+### Wi-Fi sharing and joining
+
+- "Share network" shows the standard `WIFI:` QR. "Share as image" encodes it as a PNG in JS
+  (`src/utils/qrPng.ts`, no view-snapshot module) and opens the share sheet (Quick Share,
+  AirDrop, messages). The image contains the password; the UI says so. The temp file lives
+  in `cache/wifi-share/` and is cleared ~10 min after sharing, on lock, before each new share
+  and on launch (not immediately: Android returns from the chooser before the receiver has
+  read the file)
+- "Join on this phone" (`joinWifiNetwork`) reveals the password (reveal-auth per settings)
+  and hands it to the OS: Android 11+ `Settings.ACTION_WIFI_ADD_NETWORKS` (the system's
+  "Save this network?" dialog; no Wi-Fi/location permissions; no WEP), iOS
+  `NEHotspotConfiguration` only in builds with `IOS_WIFI_JOIN=1` (Hotspot Configuration
+  entitlement). The OS then owns that copy of the password
+- Sending Wi-Fi credentials *to another phone* as a system "join network" offer (Android's
+  Quick Share Wi-Fi, iOS's password sharing) is not available to apps; the QR image is the
+  closest equivalent
+
+### Import from other apps: plaintext files, read once
+
+`ImportScreen` (Settings → Data → "Import from another app", route `Import`) reads an
+UNENCRYPTED export from Chrome/Google, Apple Passwords, Bitwarden (JSON/CSV), 1Password,
+LastPass, KeePass(XC), Proton Pass or a generic CSV (`src/import/`, pure parsers; CSV separator
+comma, semicolon or tab, detected from the header).
+
+- the file is read once through the document picker's cache copy; the parsed data (plaintext
+  passwords) is held only in a `VaultProvider` ref, never in screen state or storage, and is
+  dropped on commit, cancel, screen blur/unmount and lock; the cache copy is deleted then
+- `commitImport` requires device auth (`ensureStrongAccess`), saves with one
+  `saveSecretEntries` batch and mirrors logins to autofill like the backup import
+- encrypted Bitwarden exports are refused with a message; identities and unsupported types are
+  skipped and counted; hidden custom fields are not imported (notes are metadata, not secret storage)
+- the done screen warns the user to delete the original file from the phone, Downloads and Drive
+- never add network access, and don't keep the parsed file or its text around longer than needed
+
+### Diagnostic report: local only, shared by the user
+
+No crash reporting SDK (Sentry etc.): it needs network. Crash insight comes from Play Console /
+Xcode Organizer (OS-collected) plus a local log (`src/diagnostics/`):
+
+- records fatal and non-fatal JS errors (global handler; a fatal one is stored, up to 800 ms,
+  then handed to React Native so the crash still happens and reaches Play), unhandled promise
+  rejections (release, Hermes tracker) and `console.error` / `console.warn`
+- everything passes `scrubText` / `scrubStack` first: quoted text, URLs (incl. otpauth and
+  content://), emails, domains, long tokens and 6+ digit numbers are replaced; stacks keep
+  only function names and `file:line:col`; route names only, never params. Never log entry
+  data deliberately; the scrubber is a safety net, not a licence
+- AsyncStorage `diagnostics.events`, newest 30, repeats counted; nothing leaves the device
+  except when the user taps Settings → About → "Share diagnostic report" (share sheet, plain
+  text, with app version/build/id, OS and phone model), which can also clear it
+
+### Other secret storage keys
+
+Per entry, in `expo-secure-store`: `secret.<id>` (primary value), `fields.<id>` (secret
+template fields), `totp.<id>` (otpauth URI), `history.<id>` (up to 10 previous values).
+Metadata only flags their existence (`secretFieldKeys`, `hasTotp`, `historyCount`).
+A code-only login (`codeOnly`, only with `hasTotp`) stores no primary value.
+
+### 2FA codes view
+
+`revealAllTotp` reads every entry's otpauth URI after ONE prompt (per "require auth on
+reveal"). Exception: it doesn't prompt within 15 s of a device-auth unlock
+(`CODES_AFTER_UNLOCK_MS`, reset on lock), so opening the app on the Codes view isn't two prompts
+in a row; every other reveal still asks. The parameters live only in `CodesList` state and are
+dropped on lock. `copyTotpValue` copies a code from those parameters without a second prompt
+(only for entries with `hasTotp`). Revealing all codes doesn't stamp "last viewed".
+Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup key, see Automatic backups).
 
 ## Important limitations
 
@@ -54,14 +360,21 @@ This repository is a local-only secret manager mobile app built with Expo, React
   - auth-on-reveal
   - screenshot blocking
 - iOS real-device native install requires Apple Developer Program membership for EAS distribution
-- Import/export is intentionally deferred because it changes the threat model
+- Passkeys (Credential Manager, Android 14+) and verified apps are Android-only for now; iOS
+  has neither yet
+- Passkey interop with real sites and browsers is unverified until tested on a device (see
+  `docs/PASSKEYS.md`)
 
 ## Coding constraints for future agents
 
 - Do not add a backend or sync flow unless explicitly requested
-- Do not add import/export casually
+- Do not change the backup format or KDF parameters without versioning (`version` field)
 - Do not weaken the local-only security model without calling it out explicitly
 - Prefer platform or Expo-supported security APIs over random third-party crypto packages
+- Release Android builds have no `INTERNET` permission (`withReleaseNoNetwork`), so "no
+  network" is enforced by the OS. Legacy storage permissions and `READ_MEDIA_IMAGES` are blocked
+  via `android.blockedPermissions` in `app.config.js` (backups use SAF, sharing a FileProvider).
+  Don't add network or storage permissions back
 - Keep list metadata separate from secret values
 - Preserve backward compatibility for stored metadata when adding new fields
 
@@ -73,12 +386,30 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - copy secret
 - auto-clear clipboard
 - delete with confirm + undo
-- pin/unpin
+- pin/unpin (metadata only, no auth)
+- login fields: username and websites/apps
+- password generator and strength meter
+- Android autofill service (opt-in): fill, save prompt, keyboard suggestions, 2FA fill
+- iOS AutoFill extension (build flag, unverified until a signed CI build)
+- entry templates: login, card, Wi-Fi (QR, share QR image, join on this phone), API key,
+  secure note
+- 2FA (TOTP) codes with QR scanning; a "2FA codes" view (top-left switch on the vault list) and
+  code-only logins (2FA key, no password)
+- password history (last 10 values)
+- password health check (weak, reused, old)
+- last viewed / copied / autofilled
+- encrypted backup & restore
+- automatic encrypted backups to a chosen folder (rotating, debounced; Backup screen)
+- import from other password managers (Chrome/Google, Apple, Bitwarden, 1Password, LastPass, KeePass, Proton Pass, generic CSV)
+- Quick Settings tile and launcher shortcuts (Android)
+- passkeys in Android's sign-in sheet (Android 14+, opt-in with Autofill), synced into the vault and backups
 - tags
 - collections/folders
 - search
 - sorting
 - settings
+- light and dark themes (System / Light / Dark)
+- local diagnostic report (Settings → About), Play Console native debug symbols
 - lock overlay
 
 ## Near-term priorities
@@ -90,18 +421,34 @@ This repository is a local-only secret manager mobile app built with Expo, React
 
 ## Useful commands
 
+Node 24 (`.nvmrc`; Expo SDK 58 needs 22.13+, 24.3+ or 26+).
+
 ```bash
 source ~/.nvm/nvm.sh
 nvm use
 npx tsc --noEmit
+npx jest
 npm start
+# Android native unit tests (module), from android/ after a prebuild:
+./gradlew :vault-autofill:testDebugUnitTest
 ```
 
 ## Build notes
 
-- `eas.json` exists
-- `app.json` contains a bundle identifier
-- EAS iOS builds require Apple developer enrollment
+- Android builds are local: `npm run build:android:dev:arm64` (see `docs/RELEASE.md`)
+- `package-lock.json` is committed; CI uses `npm ci --legacy-peer-deps` until
+  `@bacons/apple-targets` supports SDK 58
+- import icons per family (`import Ionicons from '@expo/vector-icons/Ionicons'`), never from the
+  `@expo/vector-icons` barrel, which bundles every icon font
+- `android/` and `ios/` are generated by `expo prebuild --clean`; never keep hand edits or
+  keystores in them. Put native changes in config plugins or `modules/`
+- The `dev` variant (`APP_VARIANT=dev`, `com.gravityinfinite.secretvault.dev`) installs
+  alongside the Play build for USB testing
+- iOS "Join on this phone" for Wi-Fi: build with `IOS_WIFI_JOIN=1` once the App ID has the
+  Hotspot Configuration capability (otherwise the button is hidden)
+- iOS builds run on GitHub Actions (`.github/workflows/build-ios.yml`); `eas.json` is optional
+- iOS autofill: run the iOS workflow with `ios_autofill: true` once the extension App ID,
+  AutoFill capability and its provisioning profile exist (see the workflow inputs/secrets)
 
 ## If resuming work in a future session
 
@@ -110,5 +457,6 @@ Read these files first:
 1. `README.md`
 2. `AGENTS.md`
 3. `docs/ARCHITECTURE.md`
-4. `docs/ROADMAP.md`
-5. `docs/RELEASE.md`
+4. `docs/DESIGN.md`
+5. `docs/ROADMAP.md`
+6. `docs/RELEASE.md`

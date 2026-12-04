@@ -38,6 +38,43 @@ describe('settingsStorage', () => {
     });
   });
 
+  it('loads old settings without autofillEnabled and defaults it to false', async () => {
+    mockedAsyncStorage.getItem.mockResolvedValueOnce(
+      JSON.stringify({
+        lockTimeout: '30s',
+        clipboardTimeout: '15s',
+        requireAuthOnReveal: false,
+        blockScreenshots: true,
+      }),
+    );
+
+    await expect(loadVaultSettings()).resolves.toEqual({
+      lockTimeout: '30s',
+      clipboardTimeout: '15s',
+      requireAuthOnReveal: false,
+      blockScreenshots: true,
+      autofillEnabled: false,
+      autofillCopyTotp: true,
+      autofillOfferSave: true,
+      autoBackupEnabled: false,
+    });
+  });
+
+  it('accepts a stored autofillEnabled boolean and rejects other types', async () => {
+    mockedAsyncStorage.getItem.mockResolvedValueOnce(
+      JSON.stringify({ autofillEnabled: true }),
+    );
+    await expect(loadVaultSettings()).resolves.toEqual({
+      ...defaultVaultSettings,
+      autofillEnabled: true,
+    });
+
+    mockedAsyncStorage.getItem.mockResolvedValueOnce(
+      JSON.stringify({ autofillEnabled: 'yes' }),
+    );
+    await expect(loadVaultSettings()).resolves.toEqual(defaultVaultSettings);
+  });
+
   it('falls back to defaults for invalid stored payloads', async () => {
     mockedAsyncStorage.getItem.mockResolvedValueOnce(
       JSON.stringify({
@@ -55,5 +92,16 @@ describe('settingsStorage', () => {
       'local-secret-vault.settings',
       JSON.stringify(defaultVaultSettings),
     );
+  });
+
+  it('keeps valid fields when another field is invalid', async () => {
+    mockedAsyncStorage.getItem.mockResolvedValueOnce(
+      JSON.stringify({ lockTimeout: '5m', autofillEnabled: true, blockScreenshots: false }),
+    );
+    await expect(loadVaultSettings()).resolves.toEqual({
+      ...defaultVaultSettings,
+      autofillEnabled: true,
+      blockScreenshots: false,
+    });
   });
 });

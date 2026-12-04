@@ -1,0 +1,45 @@
+import { EntryKind, SecretDraft } from '../types';
+
+/**
+ * Every screen route. App.tsx registers them; screens import this type from
+ * here (not from App.tsx) to avoid an import cycle.
+ */
+export type RootStackParamList = {
+  VaultList: { focusSearch?: boolean } | undefined;
+  /** `showWifiQr` opens the Wi-Fi "Share network" sheet (vault list long-press action). */
+  SecretDetail: { secretID: string; showWifiQr?: boolean };
+  SecretEditor:
+    | {
+        draft?: SecretDraft;
+        /** Start a new entry of this template. Ignored when `draft` is set. */
+        kind?: EntryKind;
+        /** Set when the editor was opened from an autofill pending save. */
+        pendingSaveId?: string;
+        /** Set by TotpScan via navigate(..., { merge: true }); the editor applies it to `draft.totp`. */
+        scannedTotp?: string;
+        /** Set by TotpScan's "Enter key manually" (merge): opens the setup-key field. */
+        totpManual?: boolean;
+      }
+    | undefined;
+  Settings: undefined;
+  /** Scan an otpauth:// QR code; hands the URI back as SecretEditor's `scannedTotp` param (merge). */
+  TotpScan: undefined;
+  PasswordGenerator: undefined;
+  PasswordHealth: undefined;
+  /** `section: 'restore'` puts Restore first (empty vault → "Restore from a backup"). */
+  Backup: { section?: 'restore' } | undefined;
+  /** Import from another password manager. Safe to navigate to from onboarding. */
+  Import: undefined;
+  /** First-run setup flow (src/screens/onboarding). Also reachable from Settings → About. */
+  Onboarding: undefined;
+};
+
+/**
+ * Deep links (scheme `secretvault://`), used by Android shortcuts, the Quick
+ * Settings tile and the autofill save flow:
+ *   secretvault://search          -> VaultList { focusSearch: true }
+ *   secretvault://new/<kind>      -> SecretEditor { kind }
+ *   secretvault://generate        -> PasswordGenerator
+ *   secretvault://pending-save    -> VaultList (the pending-save sheet shows itself)
+ */
+export const DEEP_LINK_PREFIX = 'secretvault://';

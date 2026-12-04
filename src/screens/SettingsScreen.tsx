@@ -1,225 +1,257 @@
+import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import React from 'react';
-import {
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Switch,
-  Text,
-  View,
-} from 'react-native';
-import { RootStackParamList } from '../../App';
-import {
-  ClipboardTimeoutOption,
-  LockTimeoutOption,
-} from '../types';
-import GlassSurface from '../components/GlassSurface';
-import { useVault } from '../vault/VaultProvider';
+import Constants from 'expo-constants';
+import React, { useCallback, useState } from 'react';
+import { Alert, Platform, ScrollView, Share, StyleSheet } from 'react-native';
+import AutofillSettings from '../components/settings/AutofillSettings';
+import OptionPickerRow, { PickerOption } from '../components/settings/OptionPickerRow';
+import { haptics, ListRow, Section } from '../components/ui';
+import { buildDiagnosticReport, clearDiagnostics, diagnosticContext, getDiagnostics } from '../diagnostics';
+import { RootStackParamList } from '../navigation/types';
+import { layout } from '../theme';
+import { AppearancePreference, useAppearance, useTheme } from '../theming';
+import { ClipboardTimeoutOption, LockTimeoutOption } from '../types';
+import { autoBackupSummary } from '../vault/autoBackupText';
+import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Settings'>;
 
-const lockOptions: { value: LockTimeoutOption; label: string }[] = [
-  { value: 'immediate', label: 'Immediate' },
-  { value: '15s', label: '15s' },
-  { value: '30s', label: '30s' },
-  { value: '60s', label: '60s' },
+const lockOptions: PickerOption<LockTimeoutOption>[] = [
+  { value: 'immediate', label: 'Immediately', description: 'Locks as soon as you leave the app' },
+  { value: '15s', label: '15 seconds', description: 'After 15 seconds away' },
+  { value: '30s', label: '30 seconds', description: 'After 30 seconds away' },
+  { value: '60s', label: '1 minute', description: 'After 1 minute away' },
 ];
 
-const clipboardOptions: { value: ClipboardTimeoutOption; label: string }[] = [
-  { value: '15s', label: '15s' },
-  { value: '45s', label: '45s' },
-  { value: '90s', label: '90s' },
+const clipboardOptions: PickerOption<ClipboardTimeoutOption>[] = [
+  { value: '15s', label: '15 seconds' },
+  { value: '45s', label: '45 seconds' },
+  { value: '90s', label: '90 seconds' },
 ];
 
-const SettingsScreen: React.FC<Props> = () => {
-  const { settings, updateSettings, supportsRuntimeDeviceAuth } = useVault();
+const appearanceOptions: PickerOption<AppearancePreference>[] = [
+  { value: 'system', label: 'System' },
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+];
+
+const screenshotFooter =
+  Platform.OS === 'android'
+    ? 'Blocking screenshots also hides Secret Vault’s preview in Recents. Works in the installed app, not in Expo Go.'
+    : 'Blocks screenshots and screen recordings in the installed app, not in Expo Go.';
+
+const appVersion = Constants.expoConfig?.version ?? null;
+
+const SettingsScreen: React.FC<Props> = ({ navigation }) => {
+  const { colors } = useTheme();
+  const { preference, setPreference } = useAppearance();
+  const { updateSettings, refreshAutofillStatus, lockNow } = useVaultActions();
+  const settings = useVaultState((s) => s.settings);
+  const autoBackup = useVaultState((s) => s.autoBackup);
+  const supportsRuntimeDeviceAuth = useVaultState((s) => s.supportsRuntimeDeviceAuth);
+  const [errorCount, setErrorCount] = useState<number | null>(null);
+
+  const refreshErrorCount = useCallback(() => {
+    void getDiagnostics().then((events) => setErrorCount(events.length));
+  }, []);
+
+  // The provider also refreshes on return to the foreground; this covers
+  // navigating back to Settings within the app.
+  useFocusEffect(
+    useCallback(() => {
+      void refreshAutofillStatus();
+      refreshErrorCount();
+    }, [refreshAutofillStatus, refreshErrorCount]),
+  );
+
+  // Local error log (src/diagnostics): shared only through the share sheet, never sent by the app.
+  const shareDiagnostics = useCallback(async () => {
+    const events = await getDiagnostics();
+    const share = async () => {
+      const report = buildDiagnosticReport(events, diagnosticContext());
+      try {
+        await Share.share({ title: 'Secret Vault diagnostic report', message: report });
+      } catch {
+        haptics.warning();
+      }
+    };
+    const buttons: Parameters<typeof Alert.alert>[2] = [{ text: 'Cancel', style: 'cancel' }];
+    if (events.length > 0) {
+      buttons.push({
+        text: 'Clear',
+        style: 'destructive',
+        onPress: () => {
+          void clearDiagnostics().then(() => {
+            haptics.success();
+            refreshErrorCount();
+          });
+        },
+      });
+    }
+    buttons.push({ text: 'Share', onPress: () => void share() });
+    Alert.alert(
+      'Share diagnostic report?',
+      'It lists recent app errors with the app version and phone model, to help fix problems. ' +
+        'It never includes your entries, usernames, passwords, codes or websites. You choose who gets it.',
+      buttons,
+    );
+  }, [refreshErrorCount]);
 
   return (
-    <View style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        <GlassSurface style={styles.section}>
-          <Text style={styles.sectionTitle}>Security</Text>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
+      <AutofillSettings />
 
-          <View style={styles.row}>
-            <View style={styles.rowCopy}>
-              <Text style={styles.rowTitle}>Require auth on every reveal</Text>
-              <Text style={styles.rowSubtitle}>
-                Prompts for device security before reveal, copy, edit, pin, and
-                delete. This is available when the device has a screen lock or
-                biometric method configured.
-              </Text>
-            </View>
-            <Switch
-              value={settings.requireAuthOnReveal}
-              onValueChange={(value) =>
-                void updateSettings({ requireAuthOnReveal: value })
-              }
-              disabled={!supportsRuntimeDeviceAuth}
-            />
-          </View>
+      <Section title="Security" footer={screenshotFooter}>
+        {supportsRuntimeDeviceAuth ? (
+          <ListRow
+            icon="lock-closed-outline"
+            title="Lock now"
+            subtitle="Close the vault until you unlock it again"
+            chevron={false}
+            onPress={() => {
+              haptics.light();
+              lockNow();
+            }}
+          />
+        ) : null}
+        <OptionPickerRow
+          icon="timer-outline"
+          title="Lock after"
+          sheetTitle="Lock Secret Vault"
+          sheetSubtitle="How long after you leave the app it locks again."
+          options={lockOptions}
+          value={settings.lockTimeout}
+          onChange={(value) => void updateSettings({ lockTimeout: value })}
+        />
+        <ListRow
+          icon="finger-print-outline"
+          title="Require authentication to reveal"
+          subtitle={
+            supportsRuntimeDeviceAuth
+              ? 'Ask for your fingerprint, face or screen lock before showing, copying, editing or deleting a secret.'
+              : 'Set up a screen lock or biometrics on this device to use this.'
+          }
+          subtitleLines={3}
+          switchValue={settings.requireAuthOnReveal}
+          onSwitchChange={(value) => void updateSettings({ requireAuthOnReveal: value })}
+          disabled={!supportsRuntimeDeviceAuth}
+        />
+        <ListRow
+          icon="eye-off-outline"
+          title="Block screenshots"
+          subtitle="Prevents screenshots and screen recordings of the app."
+          switchValue={settings.blockScreenshots}
+          onSwitchChange={(value) => void updateSettings({ blockScreenshots: value })}
+        />
+      </Section>
 
-          <View style={styles.row}>
-            <View style={styles.rowCopy}>
-              <Text style={styles.rowTitle}>Block screenshots</Text>
-              <Text style={styles.rowSubtitle}>
-                Prevents screenshots and screen recordings in supported builds.
-              </Text>
-            </View>
-            <Switch
-              value={settings.blockScreenshots}
-              onValueChange={(value) =>
-                void updateSettings({ blockScreenshots: value })
-              }
-            />
-          </View>
-        </GlassSurface>
+      <Section title="Appearance" footer="System follows your phone’s light or dark setting.">
+        <OptionPickerRow
+          icon="contrast-outline"
+          title="Theme"
+          sheetTitle="Theme"
+          options={appearanceOptions}
+          value={preference}
+          onChange={setPreference}
+        />
+      </Section>
 
-        <GlassSurface style={styles.section}>
-          <Text style={styles.sectionTitle}>Lock timeout</Text>
-          <View style={styles.chipRow}>
-            {lockOptions.map((option) => (
-              <Pressable
-                key={option.value}
-                style={[
-                  styles.chip,
-                  settings.lockTimeout === option.value && styles.chipActive,
-                ]}
-                onPress={() =>
-                  void updateSettings({ lockTimeout: option.value })
-                }
-              >
-                <Text
-                  style={[
-                    styles.chipText,
-                    settings.lockTimeout === option.value &&
-                      styles.chipTextActive,
-                  ]}
-                >
-                  {option.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </GlassSurface>
+      <Section
+        title="Clipboard"
+        footer="Copied passwords and codes are removed from the clipboard after this time."
+      >
+        <OptionPickerRow
+          icon="clipboard-outline"
+          title="Clear copied items after"
+          sheetSubtitle="Secret Vault clears what it copied, so it doesn’t linger."
+          options={clipboardOptions}
+          value={settings.clipboardTimeout}
+          onChange={(value) => void updateSettings({ clipboardTimeout: value })}
+        />
+      </Section>
 
-        <GlassSurface style={styles.section}>
-          <Text style={styles.sectionTitle}>Clipboard clear timeout</Text>
-          <View style={styles.chipRow}>
-            {clipboardOptions.map((option) => (
-              <Pressable
-                key={option.value}
-                style={[
-                  styles.chip,
-                  settings.clipboardTimeout === option.value &&
-                    styles.chipActive,
-                ]}
-                onPress={() =>
-                  void updateSettings({ clipboardTimeout: option.value })
-                }
-              >
-                <Text
-                  style={[
-                    styles.chipText,
-                    settings.clipboardTimeout === option.value &&
-                      styles.chipTextActive,
-                  ]}
-                >
-                  {option.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </GlassSurface>
+      <Section
+        title="Data"
+        footer={
+          autoBackup.enabled && autoBackup.configured
+            ? 'If this device is lost or reset, restore from the newest file in your backup folder with your backup password.'
+            : 'Automatic backups are off. If this device is lost, reset or the app is removed, your vault goes with it unless you’ve exported a backup.'
+        }
+      >
+        <ListRow
+          icon="archive-outline"
+          title="Backup & restore"
+          subtitle={`Automatic backups: ${autoBackupSummary(autoBackup)}`}
+          subtitleLines={3}
+          onPress={() => navigation.navigate('Backup')}
+        />
+        <ListRow
+          icon="download-outline"
+          title="Import from another app"
+          subtitle="Chrome, Apple, Bitwarden, 1Password and more"
+          onPress={() => navigation.navigate('Import')}
+        />
+        <ListRow
+          icon="pulse-outline"
+          title="Password health"
+          subtitle="Find weak, reused and old passwords"
+          onPress={() => navigation.navigate('PasswordHealth')}
+        />
+        <ListRow
+          icon="sparkles-outline"
+          title="Password generator"
+          subtitle="Create one to copy, e.g. when signing up in another app"
+          onPress={() => navigation.navigate('PasswordGenerator')}
+        />
+      </Section>
 
-        <GlassSurface style={styles.section}>
-          <Text style={styles.sectionTitle}>About your data</Text>
-          <Text style={styles.aboutText}>
-            Secrets stay local to this device. There is no account, sync
-            service, or remote backup in this app. If the device is lost,
-            reinstalled, or reset, your vault may be lost unless you build your
-            own migration path later.
-          </Text>
-          <Text style={styles.aboutText}>
-            Export and import are intentionally not enabled right now because
-            they create a second high-value artifact outside the vault.
-          </Text>
-        </GlassSurface>
-      </ScrollView>
-    </View>
+      <Section
+        title="About"
+        footer="No account, no cloud, no tracking. Your vault never leaves this device unless you export a backup. Error reports stay on this phone unless you share one."
+      >
+        <ListRow
+          icon="shield-checkmark-outline"
+          iconColor={colors.success}
+          title="Secret Vault"
+          value={appVersion ? `Version ${appVersion}` : undefined}
+        />
+        <ListRow
+          icon="hand-right-outline"
+          title="Show welcome again"
+          subtitle="Go through the setup steps again"
+          onPress={() => navigation.navigate('Onboarding')}
+        />
+        <ListRow
+          icon="bug-outline"
+          title="Share diagnostic report"
+          subtitle={
+            errorCount === null
+              ? 'Recent app errors, to help fix problems'
+              : errorCount === 0
+                ? 'No errors recorded'
+                : `${errorCount} recent ${errorCount === 1 ? 'error' : 'errors'} recorded`
+          }
+          onPress={() => void shareDiagnostics()}
+        />
+      </Section>
+    </ScrollView>
   );
 };
 
 export default SettingsScreen;
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-  },
-  scrollContent: {
-    padding: 18,
-    paddingBottom: 40,
-    gap: 16,
-  },
-  section: {
-    borderRadius: 24,
-    padding: 18,
-  },
-  sectionTitle: {
-    color: '#f7fbff',
-    fontSize: 18,
-    fontWeight: '800',
-    marginBottom: 14,
-  },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-    marginBottom: 18,
-  },
-  rowCopy: {
-    flex: 1,
-  },
-  rowTitle: {
-    color: '#f6f7fb',
-    fontSize: 15,
-    fontWeight: '700',
-    marginBottom: 4,
-  },
-  rowSubtitle: {
-    color: '#a7b7cf',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  chipRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  chip: {
-    backgroundColor: '#19263b',
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderWidth: 1,
-    borderColor: '#243754',
-  },
-  chipActive: {
-    backgroundColor: '#d5ff5f',
-    borderColor: '#d5ff5f',
-  },
-  chipText: {
-    color: '#dde7f6',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  chipTextActive: {
-    color: '#1b2a03',
-  },
-  aboutText: {
-    color: '#a7b7cf',
-    fontSize: 14,
-    lineHeight: 20,
-    marginBottom: 10,
+  screen: { flex: 1 },
+  content: {
+    width: '100%',
+    maxWidth: layout.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: layout.gutter,
+    paddingTop: layout.gutter,
+    paddingBottom: 48,
   },
 });

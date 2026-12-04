@@ -1,0 +1,76 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Read Chrome's "Autofill using another service" state and deep-link to it. -->
+  <queries>
+    <package android:name="com.android.chrome" />
+    <package android:name="com.chrome.beta" />
+    <package android:name="com.chrome.dev" />
+    <package android:name="com.chrome.canary" />
+    <!-- Launcher apps only (the "Choose an app" picker); not QUERY_ALL_PACKAGES. -->
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+  </queries>
+  <application>
+    <service
+      android:name="expo.modules.vaultautofill.VaultAutofillService"
+      android:label="@string/app_name"
+      android:exported="true"
+      android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+      <intent-filter>
+        <action android:name="android.service.autofill.AutofillService" />
+      </intent-filter>
+      <meta-data
+        android:name="android.autofill"
+        android:resource="@xml/vault_autofill_service_config" />
+    </service>
+
+    <!-- Credential Manager provider (passkeys + saved passwords). Android 14+ only: see res/values*/vault_credential_provider.xml.
+         No android:icon: it inherits the app's launcher icon (a white glyph vanished on light settings pages). -->
+    <service
+      android:name="expo.modules.vaultautofill.VaultCredentialProviderService"
+      android:label="@string/app_name"
+      android:enabled="@bool/vault_credential_provider_enabled"
+      android:exported="true"
+      android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+      <intent-filter>
+        <action android:name="android.service.credentials.CredentialProviderService" />
+      </intent-filter>
+      <meta-data
+        android:name="android.credentials.provider"
+        android:resource="@xml/vault_credential_provider" />
+    </service>
+
+    <service
+      android:name="expo.modules.vaultautofill.VaultTileService"
+      android:label="@string/app_name"
+      android:icon="@drawable/vault_ic_tile_lock"
+      android:exported="true"
+      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+    </service>
+
+    <activity
+      android:name="expo.modules.vaultautofill.AutofillAuthActivity"
+      android:exported="false"
+      android:excludeFromRecents="true"
+      android:taskAffinity=""
+      android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection"
+      android:theme="@style/VaultAutofill.Translucent" />
+
+    <activity
+      android:name="expo.modules.vaultautofill.CredentialProviderActivity"
+      android:exported="false"
+      android:excludeFromRecents="true"
+      android:taskAffinity=""
+      android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection"
+      android:theme="@style/VaultAutofill.Translucent" />
+
+    <!-- Clipboard auto-clear backstop (AlarmManager), so a clear survives process death. -->
+    <receiver
+      android:name="expo.modules.vaultautofill.ClipboardClearReceiver"
+      android:exported="false" />
+  </application>
+</manifest>

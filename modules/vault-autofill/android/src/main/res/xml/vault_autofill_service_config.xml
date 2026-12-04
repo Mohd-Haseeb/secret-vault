@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- supportsInlineSuggestions: without it Android never sends an
+     InlineSuggestionsRequest, so keyboard (Gboard) suggestion chips can't appear. -->
+<autofill-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsInlineSuggestions="true" />

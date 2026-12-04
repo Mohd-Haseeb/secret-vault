@@ -8,29 +8,55 @@ export const defaultVaultSettings: VaultSettings = {
   clipboardTimeout: '45s',
   requireAuthOnReveal: true,
   blockScreenshots: true,
+  autofillEnabled: false,
+  autofillCopyTotp: true,
+  autofillOfferSave: true,
+  autoBackupEnabled: false,
 };
 
-function isVaultSettings(value: unknown): value is Partial<VaultSettings> {
-  if (!value || typeof value !== 'object') {
-    return false;
-  }
+/**
+ * Onboarding turns automatic backups on for new installs (after the folder and
+ * password are set up). Existing users keep the default (false) until they set
+ * it up in Backup & restore.
+ */
+export const AUTO_BACKUP_ENABLED_FOR_NEW_USERS = true;
 
+const LOCK_TIMEOUTS: readonly VaultSettings['lockTimeout'][] = ['immediate', '15s', '30s', '60s'];
+const CLIPBOARD_TIMEOUTS: readonly VaultSettings['clipboardTimeout'][] = ['15s', '45s', '90s'];
+const BOOLEAN_KEYS = [
+  'requireAuthOnReveal',
+  'blockScreenshots',
+  'autofillEnabled',
+  'autofillCopyTotp',
+  'autofillOfferSave',
+  'autoBackupEnabled',
+] as const;
+
+/**
+ * Keeps every valid field and falls back to the default for each invalid or
+ * missing one, so one unknown value (e.g. written by a newer build before a
+ * downgrade) doesn't silently reset every security setting.
+ */
+export function sanitizeVaultSettings(value: unknown): VaultSettings {
+  const result: VaultSettings = { ...defaultVaultSettings };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return result;
+  }
   const candidate = value as Record<string, unknown>;
-  return (
-    (candidate.lockTimeout === undefined ||
-      candidate.lockTimeout === 'immediate' ||
-      candidate.lockTimeout === '15s' ||
-      candidate.lockTimeout === '30s' ||
-      candidate.lockTimeout === '60s') &&
-    (candidate.clipboardTimeout === undefined ||
-      candidate.clipboardTimeout === '15s' ||
-      candidate.clipboardTimeout === '45s' ||
-      candidate.clipboardTimeout === '90s') &&
-    (candidate.requireAuthOnReveal === undefined ||
-      typeof candidate.requireAuthOnReveal === 'boolean') &&
-    (candidate.blockScreenshots === undefined ||
-      typeof candidate.blockScreenshots === 'boolean')
-  );
+  if (LOCK_TIMEOUTS.includes(candidate.lockTimeout as VaultSettings['lockTimeout'])) {
+    result.lockTimeout = candidate.lockTimeout as VaultSettings['lockTimeout'];
+  }
+  if (
+    CLIPBOARD_TIMEOUTS.includes(candidate.clipboardTimeout as VaultSettings['clipboardTimeout'])
+  ) {
+    result.clipboardTimeout = candidate.clipboardTimeout as VaultSettings['clipboardTimeout'];
+  }
+  for (const key of BOOLEAN_KEYS) {
+    if (typeof candidate[key] === 'boolean') {
+      result[key] = candidate[key] as boolean;
+    }
+  }
+  return result;
 }
 
 export async function loadVaultSettings(): Promise<VaultSettings> {
@@ -39,26 +65,17 @@ export async function loadVaultSettings(): Promise<VaultSettings> {
     if (!payload) {
       return defaultVaultSettings;
     }
-
-    const parsed = JSON.parse(payload) as unknown;
-    if (!isVaultSettings(parsed)) {
-      return defaultVaultSettings;
-    }
-
-    return {
-      ...defaultVaultSettings,
-      ...parsed,
-    };
+    return sanitizeVaultSettings(JSON.parse(payload) as unknown);
   } catch (error) {
     console.warn('Failed to load vault settings', error);
     return defaultVaultSettings;
   }
 }
 
+/**
+ * Throws when the settings can't be persisted: callers roll back, so a
+ * security setting never looks changed while the old value is still stored.
+ */
 export async function saveVaultSettings(settings: VaultSettings): Promise<void> {
-  try {
-    await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  } catch (error) {
-    console.warn('Failed to save vault settings', error);
-  }
+  await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 }

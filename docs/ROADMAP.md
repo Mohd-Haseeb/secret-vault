@@ -2,60 +2,44 @@
 
 ## Current state
 
-The app supports the core local vault experience:
+Shipped (see `AGENTS.md` → Current product features for the full list):
 
-- vault list
-- detail view
-- editor
-- settings
-- search
-- tags
-- collections
-- sorting
-- pinned secrets
-- clipboard clear
-- confirm delete + undo
+- vault list with search, tags, collections, sorting, pins; tablet/desktop-window layout
+- detail, editor and templates (login, card, Wi-Fi, API key, note, secret), passkey entries
+- password generator, strength meter, password history, password health, 2FA (TOTP)
+- clipboard auto-clear, delete + undo, lock overlay, screenshot blocking
+- Android autofill (fill, save prompt, keyboard suggestions, 2FA), verified apps,
+  passkeys and passwords in Android's sign-in sheet (14+), Quick Settings tile, shortcuts
+- encrypted manual backup & restore, automatic encrypted backups to a chosen folder
+- import from other password managers
+- first-run onboarding
+- iOS AutoFill extension and Wi-Fi join behind build flags (unverified until a signed build)
 
 ## Short-term priorities
 
 ### 1. Real build validation
 
-- build outside Expo Go
-- validate auth-on-reveal
-- validate screenshot blocking
-- validate clipboard timeout
-- validate lock timeout
+- validate auth-on-reveal, screenshot blocking, clipboard and lock timeouts on device
+- verify release builds have no INTERNET permission (`aapt dump permissions`) and that SAF
+  backups, sharing and the camera still work
+- passkey interop with real sites/browsers (`docs/PASSKEYS.md`)
+- first signed iOS build (autofill extension, Wi-Fi join)
 
 ### 2. Automated tests
 
-Target:
+Covered: settings persistence, delete + undo, lock timing, clipboard timing, import,
+backup, autofill toggle, passkeys, onboarding logic. Still missing:
 
-- settings persistence
-- sorting
-- tag filtering
-- collection filtering
-- delete + undo
-- lock timing
-- clipboard timing
+- sorting, tag and collection filtering (VaultList logic)
+- deep-link parsing (`src/navigation/linking.ts`)
+- screen render tests (list, detail, editor, import, backup)
 
 ### 3. Release polish
 
-- app icon
-- splash assets
 - better settings copy
 - more polished empty/loading states
 
 ## Deferred backlog
-
-### Import/export
-
-Deferred on purpose.
-
-Reason:
-
-- creates a second high-value artifact outside the vault
-- requires explicit encrypted format design
-- requires careful warning UX
 
 ### Advanced organization
 
@@ -65,13 +49,15 @@ Reason:
 
 ### Data recovery
 
-- malformed metadata recovery
-- backup/restore workflow
+- a recovery flow for a malformed metadata index (today the app refuses to overwrite it)
 
 ### Auditability
 
 - local-only action log
-- last viewed/copied timestamps
+
+### Platform
+
+- passkeys and verified apps on iOS
 
 ## Decision principles
 

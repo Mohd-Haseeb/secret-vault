@@ -21,6 +21,16 @@ on:
         options:
           - "Release"
           - "Debug"
+      ios_autofill:
+        description: "Include the AutoFill credential-provider extension (needs capability on both App IDs + BUILD_EXTENSION_PROVISION_PROFILE_BASE64)"
+        required: false
+        default: false
+        type: boolean
+      ios_wifi_join:
+        description: "Enable Wi-Fi 'Join on this phone' (needs the Hotspot Configuration capability on the App ID and in the provisioning profile)"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -64,10 +74,17 @@ jobs:
           node-version-file: .nvmrc
           cache: "npm"
 
+      # --legacy-peer-deps: @bacons/apple-targets 5 (SDK 55 era) pulls an
+      # @expo/require-utils that wants typescript ^5 while the app uses 6, which
+      # strict peer checking rejects. Drop it once apple-targets supports SDK 58.
       - name: 📦 Install npm dependencies
         run: npm ci --legacy-peer-deps
 
       - name: 📱 Prebuild iOS Native Project
+        env:
+          IOS_AUTOFILL: ${{ github.event.inputs.ios_autofill == 'true' && '1' || '' }}
+          IOS_WIFI_JOIN: ${{ github.event.inputs.ios_wifi_join == 'true' && '1' || '' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npx expo prebuild --platform ios --no-install
 
       - name: 🍎 Install CocoaPods dependencies
@@ -104,6 +121,7 @@ jobs:
           BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
           BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          BUILD_EXTENSION_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_EXTENSION_PROVISION_PROFILE_BASE64 }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || 'temporary-ci-password' }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
@@ -134,6 +152,16 @@ jobs:
             PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" /dev/stdin <<< $(security cms -D -i "$PP_PATH"))
             echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
 
+            if [ -n "$BUILD_EXTENSION_PROVISION_PROFILE_BASE64" ]; then
+              EXT_PP_PATH="$RUNNER_TEMP/build_ext_pp.mobileprovision"
+              echo "$BUILD_EXTENSION_PROVISION_PROFILE_BASE64" | base64 --decode > "$EXT_PP_PATH"
+              EXT_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(security cms -D -i "$EXT_PP_PATH"))
+              cp "$EXT_PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${EXT_UUID}.mobileprovision"
+              EXT_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" /dev/stdin <<< $(security cms -D -i "$EXT_PP_PATH"))
+              echo "ext_profile_name=$EXT_NAME" >> "$GITHUB_OUTPUT"
+              echo "Extension provisioning profile installed: $EXT_NAME ($EXT_UUID)"
+            fi
+
             if [ -z "$APPLE_TEAM_ID" ]; then
               TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print TeamIdentifier:0" /dev/stdin <<< $(security cms -D -i "$PP_PATH"))
               echo "team_id=$TEAM_ID" >> "$GITHUB_OUTPUT"
@@ -153,6 +181,11 @@ jobs:
           EXPORT_METHOD="${{ github.event.inputs.export_method || 'ad-hoc' }}"
           TEAM_ID="${{ steps.sign-setup.outputs.team_id }}"
           PROFILE_NAME="${{ steps.sign-setup.outputs.profile_name }}"
+          EXT_PROFILE_NAME="${{ steps.sign-setup.outputs.ext_profile_name }}"
+          EXT_ENTRY=""
+          if [ "${{ github.event.inputs.ios_autofill }}" = "true" ] && [ -n "$EXT_PROFILE_NAME" ]; then
+            EXT_ENTRY="<key>${BUNDLE_ID}.autofill</key><string>${EXT_PROFILE_NAME}</string>"
+          fi
 
           mkdir -p ios/build
           cat <<EOF > ios/build/ExportOptions.plist
@@ -170,6 +203,7 @@ jobs:
               <dict>
                   <key>${BUNDLE_ID}</key>
                   <string>${PROFILE_NAME}</string>
+                  ${EXT_ENTRY}
               </dict>
               <key>destination</key>
               <string>export</string>
@@ -180,6 +214,21 @@ jobs:
           echo "ExportOptions.plist generated:"
           cat ios/build/ExportOptions.plist
 
+      - name: 🧩 Assign per-target provisioning profiles (AutoFill extension)
+        if: steps.sign-setup.outputs.has_signing == 'true' && github.event.inputs.ios_autofill == 'true' && steps.sign-setup.outputs.ext_profile_name != ''
+        run: |
+          # A single PROVISIONING_PROFILE_SPECIFIER on the xcodebuild command line would
+          # apply to every target, so write the profile names into the project instead.
+          PBX=$(find ios -maxdepth 2 -name project.pbxproj ! -path "*Pods*" | head -n 1)
+          APP_PROFILE='${{ steps.sign-setup.outputs.profile_name }}'
+          EXT_PROFILE='${{ steps.sign-setup.outputs.ext_profile_name }}'
+          APP_PROFILE="$APP_PROFILE" EXT_PROFILE="$EXT_PROFILE" BUNDLE_ID="$BUNDLE_ID" perl -0pi -e '
+            my ($a, $e, $b) = ($ENV{APP_PROFILE}, $ENV{EXT_PROFILE}, quotemeta($ENV{BUNDLE_ID}));
+            s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = $b\.autofill;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID}.autofill;\n$1PROVISIONING_PROFILE_SPECIFIER = "$e";/mg;
+            s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = $b;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID};\n$1PROVISIONING_PROFILE_SPECIFIER = "$a";/mg;
+          ' "$PBX"
+          grep -n "PROVISIONING_PROFILE_SPECIFIER" "$PBX"
+
       - name: 🔨 Build Xcode Archive (Signed)
         if: steps.sign-setup.outputs.has_signing == 'true'
         run: |
@@ -187,6 +236,11 @@ jobs:
           WORKSPACE="${{ steps.detect.outputs.workspace }}"
           SCHEME="${{ steps.detect.outputs.scheme }}"
           mkdir -p ios/build
+          # With the AutoFill extension each target has its own profile (set in the project).
+          SPECIFIER_ARG="PROVISIONING_PROFILE_SPECIFIER=${{ steps.sign-setup.outputs.profile_name }}"
+          if [ "${{ github.event.inputs.ios_autofill }}" = "true" ] && [ -n "${{ steps.sign-setup.outputs.ext_profile_name }}" ]; then
+            SPECIFIER_ARG="CODE_SIGN_STYLE=Manual"
+          fi
 
           echo "Archiving iOS app with signing: $WORKSPACE (scheme: $SCHEME)..."
           set -o pipefail
@@ -198,7 +252,7 @@ jobs:
             -archivePath ios/build/SecretVault.xcarchive \
             DEVELOPMENT_TEAM="${{ steps.sign-setup.outputs.team_id }}" \
             CODE_SIGN_STYLE="Manual" \
-            PROVISIONING_PROFILE_SPECIFIER="${{ steps.sign-setup.outputs.profile_name }}" \
+            "$SPECIFIER_ARG" \
             CODE_SIGN_IDENTITY="${{ github.event.inputs.export_method == 'development' && 'Apple Development' || 'Apple Distribution' }}" \
             ENABLE_USER_SCRIPT_SANDBOXING=NO \
             2>&1 | tee ios/build/xcodebuild.log
