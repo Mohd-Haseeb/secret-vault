@@ -6,8 +6,9 @@ import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Linking, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { AppState, Linking, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import IconButton from '../components/IconButton';
 import { Button, EmptyState, haptics } from '../components/ui';
 import { RootStackParamList } from '../navigation/types';
 import { radii, themes } from '../theme';
@@ -19,6 +20,8 @@ type Props = NativeStackScreenProps<RootStackParamList, 'TotpScan'>;
 
 /** Largest scanning window; smaller on short (landscape) windows. */
 const MAX_FRAME = 248;
+/** How long a scan error stays up. */
+const MESSAGE_MS = 3000;
 const CORNER = 34;
 const CORNER_WIDTH = 4;
 // The camera preview is dark in both themes, so everything drawn over it uses the dark palette.
@@ -61,7 +64,8 @@ const TotpScanScreen: React.FC<Props> = ({ navigation }) => {
   const frame = scanFrameSize(width, height);
   const { noteLeavingApp } = useVaultActions();
   const [picking, setPicking] = useState(false);
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
+  const [torch, setTorch] = useState(false);
   const [found, setFound] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const handledRef = useRef(false);
@@ -74,6 +78,21 @@ const TotpScanScreen: React.FC<Props> = ({ navigation }) => {
   useEffect(() => {
     if (sessionLocked && navigation.canGoBack()) navigation.goBack();
   }, [sessionLocked, navigation]);
+
+  // Granting the camera in system settings: pick it up when the app comes back.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void getPermission().catch(() => undefined);
+    });
+    return () => sub.remove();
+  }, [getPermission]);
+
+  // Scan/paste messages go away on their own.
+  useEffect(() => {
+    if (!message) return;
+    const t = setTimeout(() => setMessage(null), MESSAGE_MS);
+    return () => clearTimeout(t);
+  }, [message]);
 
   useEffect(
     () => () => {
@@ -128,6 +147,12 @@ const TotpScanScreen: React.FC<Props> = ({ navigation }) => {
     }
     if (isTotpSetupUri(text)) {
       accept(text);
+      // The link holds the 2FA secret: don't leave it on the clipboard.
+      try {
+        if ((await Clipboard.getStringAsync()).trim() === text) await Clipboard.setStringAsync('');
+      } catch {
+        // Best effort.
+      }
       return;
     }
     haptics.warning();
@@ -270,7 +295,16 @@ const TotpScanScreen: React.FC<Props> = ({ navigation }) => {
         </View>
       ) : null}
       {altActions}
-      <Button title="Enter key manually" icon="create-outline" variant="tertiary" onPress={enterManually} />
+      <View style={styles.manualRow}>
+        <Button title="Enter key manually" icon="create-outline" variant="tertiary" onPress={enterManually} />
+        <IconButton
+          name={torch ? 'flashlight' : 'flashlight-outline'}
+          label="Torch"
+          selected={torch}
+          color={ON_CAMERA_TEXT}
+          onPress={() => setTorch((t) => !t)}
+        />
+      </View>
     </>
   );
 
@@ -295,6 +329,10 @@ const TotpScanScreen: React.FC<Props> = ({ navigation }) => {
             facing="back"
             barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
             onBarcodeScanned={handleScanned}
+            enableTorch={torch}
+            onMountError={() =>
+              setMessage('Couldn’t start the camera. Close other apps using it, or paste the link.')
+            }
           />
         ) : null}
         {landscape ? (
@@ -372,6 +410,7 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
     gap: 10,
     alignSelf: 'stretch',
   },
+  manualRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   altButton: { flexGrow: 1, flexBasis: 140 },
   title: {
     ...themes.dark.textStyles.headline,

@@ -1,14 +1,20 @@
 import { NavigationContainerRefWithCurrent, StackActions } from '@react-navigation/native';
-import React, { useState } from 'react';
-import { Alert, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Text, View } from 'react-native';
 import { RootStackParamList } from '../../navigation/types';
 import { monoFont, radii } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
 import { useVaultActions, useVaultState } from '../../vault/VaultProvider';
 import Monogram from '../Monogram';
-import { Button, haptics, Sheet } from '../ui';
+import { Button, haptics, Sheet, useConfirm } from '../ui';
 
 type Props = { navigationRef: NavigationContainerRefWithCurrent<RootStackParamList> };
+
+/** Screens where a popup would interrupt typing, a scan or a file flow; the sheet waits. */
+export const PENDING_SAVE_HOLD_ROUTES: readonly string[] = ['SecretEditor', 'Backup', 'Import', 'TotpScan', 'Onboarding'];
+
+const currentRouteName = (ref: Props['navigationRef']): string | undefined =>
+  ref.isReady() ? ref.getCurrentRoute()?.name : undefined;
 
 /** Same width for every password: the dots never hint at its length. */
 const HIDDEN_PASSWORD = '•'.repeat(12);
@@ -17,7 +23,8 @@ const HIDDEN_PASSWORD = '•'.repeat(12);
  * Offers the oldest autofill pending save as a bottom sheet. Rendered once in
  * App.tsx; unmounts (no close animation) as soon as the vault locks.
  *
- * "Not now" only hides it until the app restarts (it stays waiting); "Don't
+ * "Not now" only hides it until the app restarts or the user taps Review in the
+ * Autofill-off dialog (it stays waiting); "Don't
  * save" deletes the captured login for good, after a confirmation. The sheet
  * never holds the password: it is read from the native store when the user
  * saves or applies it.
@@ -28,12 +35,35 @@ const PendingSaveSheet: React.FC<Props> = ({ navigationRef }) => {
   const { findPendingSaveMatch, applyPendingSaveToEntry, dismissPendingSave, draftFromPendingSave } = useVaultActions();
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const pendingSaves = useVaultState((s) => s.pendingSaves);
+  const hasPendingUndo = useVaultState((s) => s.hasPendingUndo);
+  const reviewRequest = useVaultState((s) => s.pendingReviewRequest);
   const [snoozed, setSnoozed] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const confirm = useConfirm();
+  const [routeName, setRouteName] = useState(() => currentRouteName(navigationRef));
+  useEffect(() => {
+    setRouteName(currentRouteName(navigationRef));
+    const update = () => setRouteName(currentRouteName(navigationRef));
+    const unsubState = navigationRef.addListener('state', update);
+    return unsubState;
+  }, [navigationRef]);
+
+  // "Review" from the Autofill-off dialog: forget what was snoozed so the sheet shows again.
+  const lastReviewRequest = useRef(reviewRequest);
+  useEffect(() => {
+    if (lastReviewRequest.current !== reviewRequest) {
+      lastReviewRequest.current = reviewRequest;
+      setSnoozed([]);
+    }
+  }, [reviewRequest]);
 
   const visible = pendingSaves.filter((p) => !snoozed.includes(p.id));
   const current = visible[0];
   if (sessionLocked || !current) return null;
+  // A modal would cover the Undo banner of a delete a moment ago.
+  if (hasPendingUndo) return null;
+  // Not over the editor, backup/import flows, the scanner or onboarding.
+  if (routeName && PENDING_SAVE_HOLD_ROUTES.includes(routeName)) return null;
 
   const match = findPendingSaveMatch(current.id);
   const snooze = () => setSnoozed((s) => [...s, current.id]);
@@ -60,7 +90,8 @@ const PendingSaveSheet: React.FC<Props> = ({ navigationRef }) => {
     }
     if (!draft) return;
     if (navigationRef.isReady()) {
-      setSnoozed((s) => [...s, id]);
+      // Not snoozed: the sheet is held while the editor is open and shows again when the
+      // user backs out without saving (a saved or discarded login is gone from the list).
       // Push, never navigate: navigating while an editor is open would replace
       // its params and silently throw away the user's unsaved edits.
       navigationRef.dispatch(StackActions.push('SecretEditor', { draft, pendingSaveId: id }));
@@ -69,21 +100,16 @@ const PendingSaveSheet: React.FC<Props> = ({ navigationRef }) => {
 
   const discard = () => {
     const { id, displayName } = current;
-    Alert.alert(
-      'Don’t save this login?',
-      `The login you used for ${displayName} will be deleted from Secret Vault’s waiting list. This can’t be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Don’t save',
-          style: 'destructive',
-          onPress: () => {
-            haptics.light();
-            void dismissPendingSave(id);
-          },
-        },
-      ],
-    );
+    confirm({
+      title: 'Don’t save this login?',
+      message: `The login you used for ${displayName} will be deleted from Secret Vault’s waiting list. This can’t be undone.`,
+      confirmText: 'Don’t save',
+      destructive: true,
+      onConfirm: () => {
+        haptics.light();
+        void dismissPendingSave(id);
+      },
+    });
   };
 
   const more = visible.length - 1;

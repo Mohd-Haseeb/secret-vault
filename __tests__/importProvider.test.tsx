@@ -8,6 +8,7 @@ import { useVault, VaultProvider } from '../src/vault/VaultProvider';
 const mockStore = new Map<string, string>();
 const mockFiles = new Map<string, string>();
 const mockGetPendingSaves = jest.fn();
+const mockPendingState: { listed: { id: string; password?: string }[] } = { listed: [] };
 const mockDiscardPendingSave = jest.fn();
 const mockConsumeUsageEvents = jest.fn();
 const mockSetAutofillOptions = jest.fn();
@@ -96,6 +97,12 @@ jest.mock('../modules/vault-autofill', () => ({
   getBrowserAutofillModes: async () => [],
   openBrowserAutofillSettings: async () => true,
   getPendingSaves: (...a: unknown[]) => mockGetPendingSaves(...a),
+  listPendingSaves: async (...a: unknown[]) => {
+    mockPendingState.listed = ((await mockGetPendingSaves(...a)) ?? []) as { id: string; password?: string }[];
+    return mockPendingState.listed;
+  },
+  getPendingSavePassword: async (id: string) =>
+    mockPendingState.listed.find((p) => p.id === id)?.password ?? null,
   discardPendingSave: (...a: unknown[]) => mockDiscardPendingSave(...a),
   consumeAutofillUsageEvents: (...a: unknown[]) => mockConsumeUsageEvents(...a),
   setAutofillOptions: (...a: unknown[]) => mockSetAutofillOptions(...a),
@@ -165,6 +172,23 @@ describe('VaultProvider import from other apps', () => {
     await act(async () => {
       expect(await vault.commitImport()).toBeNull();
     });
+  });
+
+  it('drops a file that finished reading after a discard (lock or cancel)', async () => {
+    await mount();
+    mockFiles.set('file:///picked/export.csv', CSV);
+    let result: Awaited<ReturnType<Vault['previewImport']>> | undefined;
+    await act(async () => {
+      const pending = vault.previewImport('file:///picked/export.csv');
+      void vault.discardImportPreview();
+      result = await pending;
+    });
+    expect(result).toBeNull();
+    expect(mockFiles.has('file:///picked/export.csv')).toBe(false);
+    await act(async () => {
+      expect(await vault.commitImport()).toBeNull();
+    });
+    expect(vault.entries).toHaveLength(0);
   });
 
   it('skips duplicates of existing entries on a second import', async () => {

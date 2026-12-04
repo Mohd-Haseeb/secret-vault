@@ -299,4 +299,28 @@ class PasskeyCoreTest {
     assertEquals("AA", sigs.getJSONObject(0).getString("cert_fingerprint_sha256"))
     assertNotNull(out.getJSONObject(0).getJSONObject("info").getString("package_name"))
   }
+
+  @Test fun sameSlotMatchesRpIdUserHandleAndBinding() {
+    val webA = StoredPasskey(
+      id = "1", rpId = "example.com", rpName = null, userName = "alice", userDisplayName = null,
+      userHandle = "dXNlcg", credentialId = "Y3JlZDE", createdAt = 1L, origin = "https://example.com",
+    )
+    val webASameSlot = webA.copy(id = "2", rpId = "Example.COM", userHandle = "dXNlcg==", origin = "https://Example.com", credentialId = "Y3JlZDI")
+    assertTrue(PasskeyPolicy.sameSlot(webA, webASameSlot))
+
+    // Different origin, userHandle, or rpId do not collide.
+    assertFalse(PasskeyPolicy.sameSlot(webA, webA.copy(id = "3", origin = "https://sub.example.com")))
+    assertFalse(PasskeyPolicy.sameSlot(webA, webA.copy(id = "4", userHandle = "b3RoZXI")))
+    assertFalse(PasskeyPolicy.sameSlot(webA, webA.copy(id = "5", rpId = "other.com")))
+
+    val appA = StoredPasskey(
+      id = "6", rpId = "example.com", rpName = null, userName = "alice", userDisplayName = null,
+      userHandle = "dXNlcg", credentialId = "Y3JlZDM", createdAt = 1L, appPackage = "com.example", appCertSha256 = certA,
+    )
+    assertTrue(PasskeyPolicy.sameSlot(appA, appA.copy(id = "7", rpId = "Example.COM", userHandle = "dXNlcg==", credentialId = "Y3JlZDQ")))
+    assertFalse(PasskeyPolicy.sameSlot(appA, appA.copy(id = "8", appPackage = "com.other")))
+    assertFalse(PasskeyPolicy.sameSlot(appA, appA.copy(id = "9", appCertSha256 = certB)))
+    assertFalse(PasskeyPolicy.sameSlot(appA, webA))
+    assertFalse(PasskeyPolicy.sameSlot(passkey(), passkey()))
+  }
 }

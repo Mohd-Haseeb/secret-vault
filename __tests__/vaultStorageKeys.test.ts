@@ -98,7 +98,10 @@ describe('vaultStorage extended keys', () => {
       history: [{ value: 'h', replacedAt: base.createdAt }],
     });
     await deleteSecretEntry('e1');
-    expect([...mockStore.keys()]).toEqual(['local-secret-vault.index']);
+    expect([...mockStore.keys()].sort()).toEqual([
+      'local-secret-vault.index',
+      'local-secret-vault.index.previous',
+    ]);
     expect(await loadSecretSummaries()).toEqual([]);
   });
 

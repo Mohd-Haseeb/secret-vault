@@ -1,5 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Pressable,
   StyleProp,
@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { monoFont, radii, touchHitSlop } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
+import { useVaultState } from '../../vault/VaultProvider';
 
 type Props = Omit<TextInputProps, 'ref'> & {
   /** React 19: ref is a plain prop. */
@@ -48,6 +49,9 @@ function TextField({
   const { colors } = useTheme();
   const styles = useStyles();
   const [hidden, setHidden] = useState(true);
+  const lockVersion = useVaultState((s) => s.lockVersion);
+  // A revealed value must not survive a lock.
+  useEffect(() => setHidden(true), [lockVersion]);
   const [focused, setFocused] = useState(false);
   return (
     <View style={[styles.container, containerStyle]}>

@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { ENTRY_TEMPLATES, resolveEntryKind } from './templates';
 import { sanitizeAppCerts } from './appCerts';
+import { isCommonPassword } from './commonPasswords';
 import type * as TotpModule from './totp';
 
 let totpModule: typeof TotpModule | null = null;
@@ -74,7 +75,12 @@ export function createEmptyDraft(kind: EntryKind): SecretDraft {
 
 function cleanFields(fields: EntryField[] | undefined): EntryField[] {
   return (fields ?? [])
-    .map((field) => ({ ...field, value: field.value.trim() }))
+    .map((field) => ({
+      ...field,
+      key: field.key.trim() || 'custom',
+      label: field.label.trim() || 'Field',
+      value: field.value.trim(),
+    }))
     .filter((field) => field.value.length > 0);
 }
 
@@ -274,8 +280,11 @@ const STRENGTH_LABELS = [
   'Very strong',
 ] as const;
 
-export function estimatePasswordStrength(password: string): PasswordStrength {
+export function estimatePasswordStrength(password: string): PasswordStrength & { hint?: string } {
   if (!password) return { score: 0, label: STRENGTH_LABELS[0] };
+  if (isCommonPassword(password)) {
+    return { score: 0, label: STRENGTH_LABELS[0], hint: 'Found in lists of leaked passwords' };
+  }
 
   let pool = 0;
   if (/[a-z]/.test(password)) pool += 26;

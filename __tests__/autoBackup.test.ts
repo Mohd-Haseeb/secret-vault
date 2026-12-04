@@ -341,7 +341,7 @@ describe('AutoBackupController', () => {
     c.markDirty();
     expect(await c.run()).toBe(false);
     expect(backupFiles()).toHaveLength(1);
-    expect(c.getStatus()).toMatchObject({ lastError: "1 entry couldn't be read", dirty: true });
+    expect(c.getStatus()).toMatchObject({ lastError: "1 entry couldn’t be read", dirty: true });
     readResult = null;
     expect(await c.run()).toBe(true);
     expect(c.getStatus()).toMatchObject({ lastError: null, dirty: false });
@@ -357,11 +357,11 @@ describe('AutoBackupController', () => {
     c.markDirty();
     mockFsState.listFails = true;
     expect(await c.run()).toBe(false);
-    expect(c.getStatus().lastError).toBe("can't reach the backup folder");
+    expect(c.getStatus().lastError).toBe('can’t reach the backup folder');
     mockFsState.listFails = false;
     mockFsState.writeFails = true;
     expect(await c.run()).toBe(false);
-    expect(c.getStatus().lastError).toBe("couldn't save the backup file");
+    expect(c.getStatus().lastError).toBe('couldn’t save the backup file');
     expect(backupFiles()).toHaveLength(1); // the half-written file was removed
     c.dispose();
   });

@@ -14,11 +14,15 @@
 			<dict>
 				<key>ProvidesPasswords</key>
 				<true/>
+				<key>ProvidesPasskeys</key>
+				<true/>
+				<key>ShowsConfigurationUI</key>
+				<true/>
 			</dict>
 		</dict>
 	</dict>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Use Face ID to confirm before Secret Vault fills a login.</string>
+	<string>Use Face ID to confirm before Secret Vault fills a login or uses a passkey.</string>
 	<!-- Team prefix ("ABCDE12345."). The extension derives its keychain group from it
 	     and its own bundle id: $(AppIdentifierPrefix)<app bundle id>.shared, the same
 	     per-variant group plugins/withIosAutofill.js gives the app. -->

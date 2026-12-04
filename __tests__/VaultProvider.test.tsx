@@ -27,6 +27,7 @@ const mockDisableAutofillService = jest.fn();
 const mockGetBrowserAutofillModes = jest.fn();
 const mockOpenBrowserAutofillSettings = jest.fn();
 const mockGetPendingSaves = jest.fn();
+const mockPendingState: { listed: { id: string; password?: string }[] } = { listed: [] };
 const mockDiscardPendingSave = jest.fn();
 const mockConsumeUsageEvents = jest.fn();
 const mockSetAutofillOptions = jest.fn();
@@ -53,6 +54,12 @@ jest.mock('../modules/vault-autofill', () => ({
   getBrowserAutofillModes: (...a: unknown[]) => mockGetBrowserAutofillModes(...a),
   openBrowserAutofillSettings: (...a: unknown[]) => mockOpenBrowserAutofillSettings(...a),
   getPendingSaves: (...a: unknown[]) => mockGetPendingSaves(...a),
+  listPendingSaves: async (...a: unknown[]) => {
+    mockPendingState.listed = ((await mockGetPendingSaves(...a)) ?? []) as { id: string; password?: string }[];
+    return mockPendingState.listed;
+  },
+  getPendingSavePassword: async (id: string) =>
+    mockPendingState.listed.find((p) => p.id === id)?.password ?? null,
   discardPendingSave: (...a: unknown[]) => mockDiscardPendingSave(...a),
   consumeAutofillUsageEvents: (...a: unknown[]) => mockConsumeUsageEvents(...a),
   setAutofillOptions: (...a: unknown[]) => mockSetAutofillOptions(...a),
@@ -94,6 +101,9 @@ jest.mock('../src/storage/vaultStorage', () => ({
   saveSecretEntries: async (entries: unknown[]) => {
     for (const entry of entries) await mockSaveSecretEntry(entry);
   },
+  purgeExpiredTrash: async () => [],
+  scanOrphanedSecrets: async () => 0,
+  recoverOrphanedSecrets: async () => [],
 }));
 
 jest.mock('expo-clipboard', () => ({
@@ -270,7 +280,7 @@ describe('VaultProvider', () => {
     expect(mockSaveSecretEntry).not.toHaveBeenCalled();
     expect(latestVault?.statusMessage).toEqual({
       tone: 'error',
-      text: 'A secret with this name already exists.',
+      text: 'An entry with this name already exists.',
     });
   });
 
@@ -354,27 +364,30 @@ describe('VaultProvider', () => {
     });
 
     expect(didDelete).toBe(true);
-    expect(mockDeleteSecretEntry).toHaveBeenCalledWith('secret-1');
+    expect(mockDeleteSecretEntry).not.toHaveBeenCalled();
+    expect(mockPatchSecretMetadata).toHaveBeenCalledWith([
+      {
+        id: 'secret-1',
+        patch: { deletedAt: expect.any(String), pinned: false },
+      },
+    ]);
     expect(latestVault?.entries).toEqual([]);
+    expect(latestVault?.trashedEntries).toHaveLength(1);
+    expect(latestVault?.trashedEntries[0].id).toBe('secret-1');
     expect(latestVault?.hasPendingUndo).toBe(true);
 
     await act(async () => {
       await latestVault!.undoDelete();
     });
 
-    expect(mockSaveSecretEntry).toHaveBeenLastCalledWith({
-      id: 'secret-1',
-      label: 'Email',
-      tags: [],
-      pinned: false,
-      createdAt: '2026-01-01T00:00:00.000Z',
-      updatedAt: '2026-01-01T00:00:00.000Z',
-      secret: 'top-secret',
-      secretFields: [],
-      totp: null,
-      history: [],
-    });
+    expect(mockPatchSecretMetadata).toHaveBeenLastCalledWith([
+      {
+        id: 'secret-1',
+        patch: { deletedAt: undefined },
+      },
+    ]);
     expect(latestVault?.entries).toHaveLength(1);
+    expect(latestVault?.trashedEntries).toEqual([]);
     expect(latestVault?.hasPendingUndo).toBe(false);
   });
 

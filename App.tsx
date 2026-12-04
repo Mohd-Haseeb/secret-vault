@@ -30,7 +30,9 @@ export type { RootStackParamList } from './src/navigation/types';
 const loadPasswordGenerator = () => require('./src/screens/PasswordGeneratorScreen').default;
 const loadPasswordHealth = () => require('./src/screens/PasswordHealthScreen').default;
 const loadBackup = () => require('./src/screens/BackupScreen').default;
+const loadDuplicates = () => require('./src/screens/DuplicatesScreen').default;
 const loadImport = () => require('./src/screens/ImportScreen').default;
+const loadTrash = () => require('./src/screens/TrashScreen').default;
 const loadTotpScan = () => require('./src/screens/TotpScanScreen').default;
 const loadSecretDetail = () => require('./src/screens/SecretDetailScreen').default;
 const loadSecretEditor = () => require('./src/screens/SecretEditorScreen').default;
@@ -210,6 +212,11 @@ function ThemedApp() {
                   options={{ title: 'Password health' }}
                 />
                 <Stack.Screen
+                  name="Duplicates"
+                  getComponent={loadDuplicates}
+                  options={{ title: 'Duplicate logins' }}
+                />
+                <Stack.Screen
                   name="Backup"
                   getComponent={loadBackup}
                   // Not frozen: clears typed backup passwords on lock.
@@ -224,6 +231,11 @@ function ThemedApp() {
                     animation: anim('fade_from_bottom'),
                     freezeOnBlur: false,
                   }}
+                />
+                <Stack.Screen
+                  name="Trash"
+                  getComponent={loadTrash}
+                  options={{ title: 'Recently deleted' }}
                 />
                 <Stack.Screen
                   name="Onboarding"

@@ -1,8 +1,10 @@
 import ExpoModulesCore
 import AuthenticationServices
 import CommonCrypto
+import CryptoKit
 import Foundation
 import NetworkExtension
+import Sodium
 import UIKit
 import UniformTypeIdentifiers
 
@@ -18,7 +20,7 @@ import UniformTypeIdentifiers
 //   credentialService  {id, password, totp?}
 // Everything that touches the shared group or ASCredentialIdentityStore is a no-op
 // unless the app was built with IOS_AUTOFILL=1 (Info.plist key
-// SecretVaultAutofillEnabled). copySensitive and deriveKeyPbkdf2 always work.
+// SecretVaultAutofillEnabled). copySensitive, deriveKeyPbkdf2 and deriveKeyArgon2id always work.
 //
 // "options" in metaService holds {copyTotpAfterFill, enabled}; the extension
 // offers nothing unless enabled is true.
@@ -30,9 +32,14 @@ import UniformTypeIdentifiers
 
 private let credentialService = "secret-vault-autofill"
 private let indexService = "secret-vault-autofill-index"
+private let passkeyIndexService = "secret-vault-autofill-passkey-index"
+private let passkeySecretService = "secret-vault-autofill-passkey-secret"
 private let metaService = "secret-vault-autofill-meta"
 private let usageService = "secret-vault-autofill-usage"
 private let identitiesStaleKey = "SecretVaultAutofillIdentitiesStale"
+private let autoBackupBookmarkKey = "SecretVaultAutoBackupBookmark"
+private let autoBackupLabelKey = "SecretVaultAutoBackupLabel"
+private let backupBookmarkUri = "ios-bookmark://auto-backup"
 
 // Websites and apps share one list ("github.com", "com.instagram.android").
 // Port of isAppPackage in src/components/entry/sites.ts: keep both sets identical
@@ -62,6 +69,13 @@ private func normalizeKey(_ raw: String) -> String {
 
 private func normalizeHost(_ raw: String) -> String {
   var h = normalizeKey(raw)
+  // Same rule as Kotlin CredentialMatcher.normalizeHost and JS normalizeWebsites:
+  // "[::1]:8080" -> "[::1]"; "host:port" -> "host"; a bare IPv6 literal (2+ colons) is left alone.
+  if h.hasPrefix("[") {
+    if let close = h.firstIndex(of: "]") { h = String(h[...close]) }
+  } else if h.filter({ $0 == ":" }).count == 1 {
+    h = String(h.prefix(while: { $0 != ":" }))
+  }
   if h.hasPrefix("www.") { h = String(h.dropFirst(4)) }
   while h.hasSuffix(".") { h = String(h.dropLast()) }
   return h
@@ -83,6 +97,25 @@ private func webDomains(websites: [String], apps: [String]) -> [String] {
 
 private func vaultError(_ message: String, code: Int = 0) -> NSError {
   NSError(domain: "VaultAutofill", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+private func base64UrlEncode(_ data: Data) -> String {
+  data.base64EncodedString()
+    .replacingOccurrences(of: "+", with: "-")
+    .replacingOccurrences(of: "/", with: "_")
+    .replacingOccurrences(of: "=", with: "")
+}
+
+private func base64UrlDecode(_ raw: String) -> Data? {
+  var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    .replacingOccurrences(of: "-", with: "+")
+    .replacingOccurrences(of: "_", with: "/")
+  while s.hasSuffix("=") { s.removeLast() }
+  let rem = s.count % 4
+  if rem == 1 { return nil }
+  if rem == 2 { s += "==" }
+  else if rem == 3 { s += "=" }
+  return Data(base64Encoded: s)
 }
 
 private func keychainError(_ operation: String, _ status: OSStatus) -> NSError {
@@ -125,7 +158,131 @@ private struct LoginMeta {
   }
 }
 
+/// Non-secret metadata of one stored passkey (passkeyIndexService).
+private struct PasskeyMeta {
+  let id: String
+  let rpId: String
+  let rpName: String?
+  let userName: String
+  let userDisplayName: String?
+  let userHandle: String
+  let credentialId: String
+  let createdAt: Int64
+  var lastUsedAt: Int64?
+  let origin: String?
+  let appPackage: String?
+  let appCertSha256: String?
+  var synced: Bool
+
+  init(
+    id: String,
+    rpId: String,
+    rpName: String?,
+    userName: String,
+    userDisplayName: String?,
+    userHandle: String,
+    credentialId: String,
+    createdAt: Int64,
+    lastUsedAt: Int64?,
+    origin: String?,
+    appPackage: String?,
+    appCertSha256: String?,
+    synced: Bool
+  ) {
+    self.id = id
+    self.rpId = rpId
+    self.rpName = rpName
+    self.userName = userName
+    self.userDisplayName = userDisplayName
+    self.userHandle = userHandle
+    self.credentialId = credentialId
+    self.createdAt = createdAt
+    self.lastUsedAt = lastUsedAt
+    self.origin = origin
+    self.appPackage = appPackage
+    self.appCertSha256 = appCertSha256
+    self.synced = synced
+  }
+
+  init?(data: Data) {
+    guard let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let id = d["id"] as? String, !id.isEmpty,
+          let rpId = d["rpId"] as? String, !rpId.isEmpty,
+          let userHandle = d["userHandle"] as? String, !userHandle.isEmpty,
+          let credentialId = d["credentialId"] as? String, !credentialId.isEmpty else { return nil }
+    func optStr(_ k: String) -> String? {
+      guard let s = d[k] as? String, !s.isEmpty else { return nil }
+      return s
+    }
+    self.init(
+      id: id,
+      rpId: rpId,
+      rpName: optStr("rpName"),
+      userName: d["userName"] as? String ?? "",
+      userDisplayName: optStr("userDisplayName"),
+      userHandle: userHandle,
+      credentialId: credentialId,
+      createdAt: (d["createdAt"] as? NSNumber)?.int64Value ?? 0,
+      lastUsedAt: (d["lastUsedAt"] as? NSNumber)?.int64Value,
+      origin: optStr("origin"),
+      appPackage: optStr("appPackage"),
+      appCertSha256: optStr("appCertSha256"),
+      synced: (d["synced"] as? Bool) ?? true
+    )
+  }
+
+  func json() -> Data? {
+    var d: [String: Any] = [
+      "id": id,
+      "rpId": rpId,
+      "userName": userName,
+      "userHandle": userHandle,
+      "credentialId": credentialId,
+      "createdAt": createdAt,
+      "synced": synced,
+    ]
+    if let rpName = rpName { d["rpName"] = rpName }
+    if let userDisplayName = userDisplayName { d["userDisplayName"] = userDisplayName }
+    if let lastUsedAt = lastUsedAt { d["lastUsedAt"] = lastUsedAt }
+    if let origin = origin { d["origin"] = origin }
+    if let appPackage = appPackage { d["appPackage"] = appPackage }
+    if let appCertSha256 = appCertSha256 { d["appCertSha256"] = appCertSha256 }
+    return try? JSONSerialization.data(withJSONObject: d)
+  }
+}
+
+private final class BackupFolderPickerDelegate: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+  private let onComplete: (URL?) -> Void
+  private var settled = false
+
+  init(onComplete: @escaping (URL?) -> Void) {
+    self.onComplete = onComplete
+  }
+
+  private func finish(_ url: URL?) {
+    guard !settled else { return }
+    settled = true
+    onComplete(url)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    finish(urls.first)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    finish(nil)
+  }
+
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    finish(nil)
+  }
+}
+
 public class VaultAutofillModule: Module {
+  private var clearTimer: Timer?
+  private var lastCopyChangeCount: Int?
+  private var folderPickerDelegate: BackupFolderPickerDelegate?
+  private var folderPickerPromise: Promise?
   private var buildEnabled: Bool {
     (Bundle.main.object(forInfoDictionaryKey: "SecretVaultAutofillEnabled") as? Bool) == true
       && accessGroup != nil
@@ -176,6 +333,17 @@ public class VaultAutofillModule: Module {
     q[kSecMatchLimit as String] = kSecMatchLimitOne
     var out: CFTypeRef?
     guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+    return out as? Data
+  }
+
+  private func keychainGetStrict(service: String, account: String) throws -> Data? {
+    var q = baseQuery(service: service, account: account)
+    q[kSecReturnData as String] = true
+    q[kSecMatchLimit as String] = kSecMatchLimitOne
+    var out: CFTypeRef?
+    let status = SecItemCopyMatching(q as CFDictionary, &out)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess else { throw keychainError("read", status) }
     return out as? Data
   }
 
@@ -251,6 +419,51 @@ public class VaultAutofillModule: Module {
     try keychainAll(service: indexService).compactMap { LoginMeta(data: $0.data) }
   }
 
+  private func loadPasskeyMeta(id: String) -> PasskeyMeta? {
+    guard let data = keychainGet(service: passkeyIndexService, account: id) else { return nil }
+    return PasskeyMeta(data: data)
+  }
+
+  private func loadAllPasskeyMeta() throws -> [PasskeyMeta] {
+    try keychainAll(service: passkeyIndexService).compactMap { PasskeyMeta(data: $0.data) }
+  }
+
+  private func parsePasskey(_ raw: [String: Any]) -> (meta: PasskeyMeta, secret: Data)? {
+    func optStr(_ k: String) -> String? {
+      guard let s = raw[k] as? String, !s.isEmpty else { return nil }
+      return s
+    }
+    guard let id = optStr("id"),
+          let rpId = optStr("rpId"),
+          let userHandle = optStr("userHandle"),
+          let credentialId = optStr("credentialId"),
+          let privateKeyB64 = optStr("privateKey"),
+          base64UrlDecode(userHandle) != nil,
+          base64UrlDecode(credentialId) != nil,
+          let derData = Data(base64Encoded: privateKeyB64, options: .ignoreUnknownCharacters),
+          (try? P256.Signing.PrivateKey(derRepresentation: derData)) != nil else {
+      return nil
+    }
+    let cleanB64 = derData.base64EncodedString()
+    guard let secretData = cleanB64.data(using: .utf8) else { return nil }
+    let meta = PasskeyMeta(
+      id: id,
+      rpId: rpId,
+      rpName: optStr("rpName"),
+      userName: raw["userName"] as? String ?? "",
+      userDisplayName: optStr("userDisplayName"),
+      userHandle: userHandle,
+      credentialId: credentialId,
+      createdAt: (raw["createdAt"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000),
+      lastUsedAt: (raw["lastUsedAt"] as? NSNumber)?.int64Value,
+      origin: optStr("origin"),
+      appPackage: optStr("appPackage"),
+      appCertSha256: optStr("appCertSha256"),
+      synced: true
+    )
+    return (meta, secretData)
+  }
+
   @available(iOS 17.0, *)
   private func identities(_ meta: LoginMeta) -> [ASPasswordCredentialIdentity] {
     // Only web domains: app ids never become QuickType suggestions for a site.
@@ -261,6 +474,20 @@ public class VaultAutofillModule: Module {
         recordIdentifier: meta.id
       )
     }
+  }
+
+  @available(iOS 17.0, *)
+  private func passkeyIdentity(_ meta: PasskeyMeta) -> ASPasskeyCredentialIdentity? {
+    guard meta.appPackage == nil,
+          let credId = base64UrlDecode(meta.credentialId), !credId.isEmpty,
+          let userHandle = base64UrlDecode(meta.userHandle) else { return nil }
+    return ASPasskeyCredentialIdentity(
+      relyingPartyIdentifier: meta.rpId,
+      userName: meta.userName,
+      credentialID: credId,
+      userHandle: userHandle,
+      recordIdentifier: meta.id
+    )
   }
 
   private var identitiesStale: Bool {
@@ -275,8 +502,8 @@ public class VaultAutofillModule: Module {
   /// would fail) or autofill is off, it only remembers to rebuild later.
   @available(iOS 17.0, *)
   private func syncIdentities(
-    stale: [ASPasswordCredentialIdentity],
-    fresh: [ASPasswordCredentialIdentity],
+    stale: [any ASCredentialIdentity],
+    fresh: [any ASCredentialIdentity],
     full: Bool,
     done: @escaping (Error?) -> Void
   ) {
@@ -292,14 +519,16 @@ public class VaultAutofillModule: Module {
         return done(nil)
       }
       if full || self.identitiesStale || !state.supportsIncrementalUpdates {
-        let all: [ASPasswordCredentialIdentity]
+        let all: [any ASCredentialIdentity]
         do {
-          all = try self.loadAllMeta().flatMap { self.identities($0) }
+          let passwords: [any ASCredentialIdentity] = try self.loadAllMeta().flatMap { self.identities($0) }
+          let passkeys: [any ASCredentialIdentity] = try self.loadAllPasskeyMeta().compactMap { self.passkeyIdentity($0) }
+          all = passwords + passkeys
         } catch {
           self.identitiesStale = true
           return done(error)
         }
-        store.replaceCredentialIdentities(with: all) { ok, error in
+        store.replaceCredentialIdentities(all) { ok, error in
           self.identitiesStale = !ok
           done(ok ? nil : failed(error))
         }
@@ -359,10 +588,10 @@ public class VaultAutofillModule: Module {
 
   private func store(_ raws: [[String: Any]], replace: Bool, promise: Promise) {
     guard supported, #available(iOS 17.0, *) else { return promise.resolve(nil) }
-    var fresh: [ASPasswordCredentialIdentity] = []
+    var fresh: [any ASCredentialIdentity] = []
     // Identities for websites an updated entry no longer lists; left in place,
     // QuickType would keep offering the login on a domain the user removed.
-    var stale: [ASPasswordCredentialIdentity] = []
+    var stale: [any ASCredentialIdentity] = []
     do {
       if replace {
         try keychainDelete(service: credentialService, account: nil)
@@ -388,6 +617,68 @@ public class VaultAutofillModule: Module {
     syncIdentities(stale: stale, fresh: fresh, full: replace) { error in
       if let error = error { promise.reject(error) } else { promise.resolve(nil) }
     }
+  }
+
+  // MARK: Helpers (Settings, Security-Scoped Backup Folder)
+
+  private func openProviderSettings(_ promise: Promise) {
+    DispatchQueue.main.async {
+      if #available(iOS 18.0, *) {
+        ASSettingsHelper.openCredentialProviderAppSettings { error in
+          promise.resolve(error == nil)
+        }
+      } else if let url = URL(string: UIApplication.openSettingsURLString) {
+        UIApplication.shared.open(url) { ok in promise.resolve(ok) }
+      } else {
+        promise.resolve(false)
+      }
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    let root = active?.windows.first { $0.isKeyWindow }?.rootViewController
+      ?? active?.windows.first?.rootViewController
+    var vc = root
+    while let presented = vc?.presentedViewController {
+      vc = presented
+    }
+    return vc
+  }
+
+  private func validateBackupName(_ raw: String) throws -> String {
+    guard !raw.isEmpty,
+          raw != ".",
+          !raw.contains(".."),
+          !raw.contains("/"),
+          !raw.contains("\\"),
+          !raw.contains("\0") else {
+      throw vaultError("Invalid backup filename", code: 12)
+    }
+    return raw
+  }
+
+  private func withBackupFolder<T>(_ body: (URL) throws -> T) throws -> T {
+    guard let data = UserDefaults.standard.data(forKey: autoBackupBookmarkKey) else {
+      throw vaultError("No backup folder selected", code: 10)
+    }
+    var isStale = false
+    let url = try URL(
+      resolvingBookmarkData: data,
+      options: [],
+      relativeTo: nil,
+      bookmarkDataIsStale: &isStale
+    )
+    guard url.startAccessingSecurityScopedResource() else {
+      throw vaultError("Backup folder access was lost", code: 11)
+    }
+    defer { url.stopAccessingSecurityScopedResource() }
+    if isStale,
+       let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+      UserDefaults.standard.set(refreshed, forKey: autoBackupBookmarkKey)
+    }
+    return try body(url)
   }
 
   // MARK: Module definition
@@ -456,17 +747,7 @@ public class VaultAutofillModule: Module {
     }
 
     AsyncFunction("openSettings") { (promise: Promise) in
-      DispatchQueue.main.async {
-        if #available(iOS 18.0, *) {
-          ASSettingsHelper.openCredentialProviderAppSettings { error in
-            promise.resolve(error == nil)
-          }
-        } else if let url = URL(string: UIApplication.openSettingsURLString) {
-          UIApplication.shared.open(url) { ok in promise.resolve(ok) }
-        } else {
-          promise.resolve(false)
-        }
-      }
+      self.openProviderSettings(promise)
     }
 
     AsyncFunction("replaceAll") { (credentials: [[String: Any]], promise: Promise) in
@@ -483,7 +764,7 @@ public class VaultAutofillModule: Module {
 
     AsyncFunction("remove") { (id: String, promise: Promise) in
       guard self.supported, #available(iOS 17.0, *) else { return promise.resolve(nil) }
-      let stale = self.loadMeta(id: id).map { self.identities($0) } ?? []
+      let stale: [any ASCredentialIdentity] = self.loadMeta(id: id).map { self.identities($0) } ?? []
       do {
         try self.keychainDelete(service: credentialService, account: id)
         try self.keychainDelete(service: indexService, account: id)
@@ -500,7 +781,14 @@ public class VaultAutofillModule: Module {
     AsyncFunction("clear") { (promise: Promise) in
       guard self.supported, #available(iOS 17.0, *) else { return promise.resolve(nil) }
       var firstError: Error?
-      for service in [credentialService, indexService, metaService, usageService] {
+      for service in [
+        credentialService,
+        indexService,
+        passkeyIndexService,
+        passkeySecretService,
+        metaService,
+        usageService,
+      ] {
         do {
           try self.keychainDelete(service: service, account: nil)
         } catch {
@@ -512,13 +800,146 @@ public class VaultAutofillModule: Module {
       }
     }
 
+    // ---- Credential Provider / Passkeys (iOS 17+) ----
+
+    Function("isCredentialProviderSupported") { () -> Bool in
+      return self.supported
+    }
+
+    AsyncFunction("isCredentialProviderEnabled") { (promise: Promise) in
+      guard self.supported else { return promise.resolve(false) }
+      ASCredentialIdentityStore.shared.getState { state in
+        if state.isEnabled { self.resyncIdentitiesIfNeeded() }
+        promise.resolve(state.isEnabled)
+      }
+    }
+
+    AsyncFunction("openCredentialProviderSettings") { (promise: Promise) in
+      self.openProviderSettings(promise)
+    }
+
+    AsyncFunction("getUnsyncedPasskeys") { () throws -> [[String: Any]] in
+      guard self.supported else { return [] }
+      var out: [[String: Any]] = []
+      for meta in try self.loadAllPasskeyMeta() where !meta.synced {
+        guard let secretData = try self.keychainGetStrict(service: passkeySecretService, account: meta.id),
+              let privateKey = String(data: secretData, encoding: .utf8), !privateKey.isEmpty else {
+          continue
+        }
+        var dict: [String: Any] = [
+          "id": meta.id,
+          "rpId": meta.rpId,
+          "userName": meta.userName,
+          "userHandle": meta.userHandle,
+          "credentialId": meta.credentialId,
+          "privateKey": privateKey,
+          "createdAt": Double(meta.createdAt),
+        ]
+        if let rpName = meta.rpName { dict["rpName"] = rpName }
+        if let userDisplayName = meta.userDisplayName { dict["userDisplayName"] = userDisplayName }
+        if let lastUsedAt = meta.lastUsedAt { dict["lastUsedAt"] = Double(lastUsedAt) }
+        if let origin = meta.origin { dict["origin"] = origin }
+        if let appPackage = meta.appPackage { dict["appPackage"] = appPackage }
+        if let appCertSha256 = meta.appCertSha256 { dict["appCertSha256"] = appCertSha256 }
+        out.append(dict)
+      }
+      return out
+    }
+
+    AsyncFunction("markPasskeysSynced") { (ids: [String]) throws in
+      guard self.supported, !ids.isEmpty else { return }
+      for id in Set(ids) {
+        guard let data = try self.keychainGetStrict(service: passkeyIndexService, account: id),
+              var meta = PasskeyMeta(data: data),
+              !meta.synced else { continue }
+        meta.synced = true
+        if let encoded = meta.json() {
+          try self.keychainSet(service: passkeyIndexService, account: id, data: encoded)
+        }
+      }
+    }
+
+    AsyncFunction("upsertPasskeys") { (passkeys: [[String: Any]], promise: Promise) in
+      guard self.supported, #available(iOS 17.0, *) else { return promise.resolve(nil) }
+      var stale: [any ASCredentialIdentity] = []
+      var fresh: [any ASCredentialIdentity] = []
+      do {
+        for raw in passkeys {
+          guard var parsed = self.parsePasskey(raw) else { continue }
+          if let old = self.loadPasskeyMeta(id: parsed.meta.id) {
+            if let oldIdentity = self.passkeyIdentity(old) { stale.append(oldIdentity) }
+            if let oldUsed = old.lastUsedAt {
+              parsed.meta.lastUsedAt = max(parsed.meta.lastUsedAt ?? oldUsed, oldUsed)
+            }
+          }
+          guard let metaJson = parsed.meta.json() else { continue }
+          try self.keychainSet(service: passkeySecretService, account: parsed.meta.id, data: parsed.secret)
+          try self.keychainSet(service: passkeyIndexService, account: parsed.meta.id, data: metaJson)
+          if let newIdentity = self.passkeyIdentity(parsed.meta) { fresh.append(newIdentity) }
+        }
+      } catch {
+        return promise.reject(error)
+      }
+      self.syncIdentities(stale: stale, fresh: fresh, full: false) { error in
+        if let error = error { promise.reject(error) } else { promise.resolve(nil) }
+      }
+    }
+
+    AsyncFunction("removePasskey") { (id: String, promise: Promise) in
+      guard self.supported, #available(iOS 17.0, *) else { return promise.resolve(nil) }
+      let stale: [any ASCredentialIdentity] = self.loadPasskeyMeta(id: id).flatMap { self.passkeyIdentity($0) }.map { [$0] } ?? []
+      do {
+        try self.keychainDelete(service: passkeySecretService, account: id)
+        try self.keychainDelete(service: passkeyIndexService, account: id)
+      } catch {
+        return promise.reject(error)
+      }
+      self.syncIdentities(stale: stale, fresh: [], full: false) { error in
+        if let error = error { promise.reject(error) } else { promise.resolve(nil) }
+      }
+    }
+
     AsyncFunction("copySensitive") { (text: String, clearAfterMs: Double, promise: Promise) in
       DispatchQueue.main.async {
-        let expiry = Date().addingTimeInterval(max(clearAfterMs, 0) / 1000.0)
+        self.clearTimer?.invalidate()
+        self.clearTimer = nil
+        let ms = max(clearAfterMs, 0)
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if ms > 0 {
+          options[.expirationDate] = Date().addingTimeInterval(ms / 1000.0)
+        }
         UIPasteboard.general.setItems(
           [[UTType.plainText.identifier: text]],
-          options: [.localOnly: true, .expirationDate: expiry]
+          options: options
         )
+        let count = UIPasteboard.general.changeCount
+        self.lastCopyChangeCount = count
+        if ms > 0 {
+          self.clearTimer = Timer.scheduledTimer(withTimeInterval: ms / 1000.0, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.clearTimer = nil
+            if self.lastCopyChangeCount == count {
+              self.lastCopyChangeCount = nil
+              if UIPasteboard.general.changeCount == count {
+                UIPasteboard.general.items = []
+              }
+            }
+          }
+        }
+        promise.resolve(true)
+      }
+    }
+
+    AsyncFunction("clearSensitive") { (promise: Promise) in
+      DispatchQueue.main.async {
+        self.clearTimer?.invalidate()
+        self.clearTimer = nil
+        if let expected = self.lastCopyChangeCount {
+          self.lastCopyChangeCount = nil
+          if UIPasteboard.general.changeCount == expected {
+            UIPasteboard.general.items = []
+          }
+        }
         promise.resolve(true)
       }
     }
@@ -604,6 +1025,122 @@ public class VaultAutofillModule: Module {
         throw vaultError("PBKDF2 failed", code: 2)
       }
       return Data(derived).base64EncodedString()
+    }
+
+    // Argon2id v1.3 (libsodium) for v2 backups; pure JS takes minutes on Hermes.
+    // libsodium supports only p = 1 and a 16-byte salt: anything else throws, and JS
+    // falls back to its own implementation. `m` is in KiB (Argon2's m).
+    AsyncFunction("deriveKeyArgon2id") { (password: String, saltBase64: String, t: Int, m: Int, p: Int) -> String in
+      guard t >= 1, t <= 16, m >= 1024, m <= 1_048_576 else {
+        throw vaultError("Invalid Argon2id parameters", code: 3)
+      }
+      guard p == 1 else {
+        throw vaultError("Unsupported Argon2id parallelism", code: 4)
+      }
+      guard let salt = Data(base64Encoded: saltBase64), salt.count == 16 else {
+        throw vaultError("Invalid salt", code: 1)
+      }
+      guard let key = Sodium().pwHash.hash(
+        outputLength: 32,
+        passwd: Array(password.utf8),
+        salt: [UInt8](salt),
+        opsLimit: t,
+        memLimit: m * 1024,
+        alg: .Argon2ID13
+      ) else {
+        throw vaultError("Argon2id failed", code: 2)
+      }
+      return Data(key).base64EncodedString()
+    }
+
+    // ---- Security-scoped backup folder picker ----
+
+    AsyncFunction("pickBackupFolder") { (promise: Promise) in
+      DispatchQueue.main.async {
+        self.folderPickerPromise?.resolve(nil)
+        self.folderPickerPromise = nil
+        self.folderPickerDelegate = nil
+
+        guard let presenter = self.topViewController() else {
+          promise.resolve(nil)
+          return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        let delegate = BackupFolderPickerDelegate { [weak self] url in
+          guard let self = self else { return }
+          self.folderPickerDelegate = nil
+          let pending = self.folderPickerPromise
+          self.folderPickerPromise = nil
+          guard let url = url else {
+            pending?.resolve(nil)
+            return
+          }
+          let accessing = url.startAccessingSecurityScopedResource()
+          defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+          do {
+            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let name = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = name.isEmpty ? "Files" : "Files › \(name)"
+            UserDefaults.standard.set(bookmark, forKey: autoBackupBookmarkKey)
+            UserDefaults.standard.set(label, forKey: autoBackupLabelKey)
+            pending?.resolve(["uri": backupBookmarkUri, "label": label])
+          } catch {
+            pending?.reject(error)
+          }
+        }
+        picker.delegate = delegate
+        picker.presentationController?.delegate = delegate
+        self.folderPickerDelegate = delegate
+        self.folderPickerPromise = promise
+        presenter.present(picker, animated: true)
+      }
+    }
+
+    AsyncFunction("getBackupFolderLabel") { () -> String? in
+      guard UserDefaults.standard.data(forKey: autoBackupBookmarkKey) != nil else { return nil }
+      return UserDefaults.standard.string(forKey: autoBackupLabelKey)
+    }
+
+    AsyncFunction("listBackupFolder") { () throws -> [String] in
+      try self.withBackupFolder { folderUrl in
+        let items = try FileManager.default.contentsOfDirectory(
+          at: folderUrl,
+          includingPropertiesForKeys: [.isRegularFileKey],
+          options: [.skipsHiddenFiles]
+        )
+        return items.compactMap { url -> String? in
+          let name = url.lastPathComponent
+          guard !name.isEmpty, !name.contains("/"), !name.contains("..") else { return nil }
+          return "\(backupBookmarkUri)/\(name)"
+        }
+      }
+    }
+
+    AsyncFunction("writeBackupFile") { (name: String, content: String) throws -> String in
+      let validName = try self.validateBackupName(name)
+      return try self.withBackupFolder { folderUrl in
+        let fileUrl = folderUrl.appendingPathComponent(validName, isDirectory: false)
+        guard let data = content.data(using: .utf8) else {
+          throw vaultError("Could not encode backup file", code: 13)
+        }
+        try data.write(to: fileUrl, options: .atomic)
+        return "\(backupBookmarkUri)/\(validName)"
+      }
+    }
+
+    AsyncFunction("deleteBackupFile") { (uriOrName: String) throws -> Bool in
+      let rawName = uriOrName.hasPrefix("\(backupBookmarkUri)/")
+        ? String(uriOrName.dropFirst("\(backupBookmarkUri)/".count))
+        : uriOrName
+      let validName = try self.validateBackupName(rawName)
+      return try self.withBackupFolder { folderUrl in
+        let fileUrl = folderUrl.appendingPathComponent(validName, isDirectory: false)
+        if FileManager.default.fileExists(atPath: fileUrl.path) {
+          try FileManager.default.removeItem(at: fileUrl)
+        }
+        return true
+      }
     }
   }
 }

@@ -279,7 +279,8 @@ describe('vaultStorage', () => {
 
     await updateSecretMetadata({ ...baseEntry('b'), pinned: true } as never);
 
-    expect(mockedSecureStore.setItemAsync).toHaveBeenCalledTimes(1);
+    // The index, then its last-known-good copy.
+    expect(mockedSecureStore.setItemAsync).toHaveBeenCalledTimes(2);
     expect(mockedSecureStore.setItemAsync.mock.calls[0][0]).toBe(
       'local-secret-vault.index',
     );

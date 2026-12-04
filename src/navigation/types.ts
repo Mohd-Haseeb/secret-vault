@@ -26,10 +26,14 @@ export type RootStackParamList = {
   TotpScan: undefined;
   PasswordGenerator: undefined;
   PasswordHealth: undefined;
+  /** Duplicate logins to review and merge. */
+  Duplicates: undefined;
   /** `section: 'restore'` puts Restore first (empty vault → "Restore from a backup"). */
-  Backup: { section?: 'restore' } | undefined;
+  Backup: { section?: 'restore' | 'check' } | undefined;
   /** Import from another password manager. Safe to navigate to from onboarding. */
   Import: undefined;
+  /** Soft-deleted entries (Recently Deleted / Trash, auto-purged after 30 days). */
+  Trash: undefined;
   /** First-run setup flow (src/screens/onboarding). Also reachable from Settings → About. */
   Onboarding: undefined;
 };

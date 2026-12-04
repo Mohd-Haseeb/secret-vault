@@ -62,7 +62,9 @@ insecure, or the caller can't be verified.
   package name for apps; exact-or-subdomain of the verified origin's host for privileged browsers.
 - `BeginGetPublicKeyCredentialOption`: parses `rpId` / `allowCredentials`; offers passkeys where
   `PasskeyPolicy.usable` holds (rpId equal, allowed id if the list is non-empty, binding check).
-- No "search all logins" action yet (the autofill service has one; optional, not built).
+- `Action` ("Search Secret Vault…"): offered when `BeginGetPasswordOption` is present so the user can
+  authenticate, search all saved password logins, and confirm filling a non-matching login (while still
+  strictly refusing stored `appCerts` mismatches).
 
 **Assertion**: authenticatorData = SHA-256(rpId) | flags | signCount(0). Signature = ECDSA-SHA256
 (DER) over authData || clientDataHash. If the caller supplies `clientDataHash` (browsers), that is
@@ -122,9 +124,11 @@ off or the login already exists exactly. The user opens the app to review it.
   "backed up". The BE/BS values must stay constant over a credential's life; both are the
   constants `FLAG_BE` / `FLAG_BS` in `PasskeyCore.kt`.
 - Only ES256. No RS256, no extensions (`clientExtensionResults` is `{}`), no PRF/largeBlob.
-- Re-registering for the same rp + user creates a second passkey (no replacement yet).
-- Android 14+ only; below that the service is disabled via `res/values/` and nothing changes.
-- iOS: not implemented.
+- Re-registering for the same `(rpId, userHandle)` and same caller binding (`origin` or
+  `appPackage + appCertSha256`) atomically supersedes the older passkey in the native store and
+  deduplicates the replaced entry during vault sync.
+- Android 14+ for Credential Manager; iOS 17+ passkeys implemented in `CredentialProviderViewController.swift`
+  and `VaultAutofillModule.swift` (active when built with `IOS_AUTOFILL=1`).
 - Passkeys were not exercised on a device by the implementer. Unverified: the system sheet UX,
   `isEnabledCredentialProviderService` (hidden API; reflection with a `Settings.Secure` fallback),
   how Chrome/Firefox treat an empty `clientDataJSON`, and entry icons.

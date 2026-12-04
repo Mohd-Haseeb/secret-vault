@@ -3,6 +3,7 @@ import { useIsFocused } from '@react-navigation/native';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityActionEvent,
+  ActivityIndicator,
   Animated,
   FlatList,
   Platform,
@@ -80,7 +81,7 @@ const CodeRowInner: React.FC<RowProps & { totp: TotpState | null }> = ({
         .join(', ')}
       accessibilityHint={params ? 'Copies the code. Long press for more.' : 'Shows the code.'}
       accessibilityActions={[
-        { name: 'open', label: 'Open item' },
+        { name: 'open', label: 'Open entry' },
         { name: 'longpress', label: 'Quick actions' },
       ]}
       onAccessibilityAction={onAccessibilityAction}
@@ -171,6 +172,7 @@ const CodesList: React.FC<Props> = ({
   onClearSearch,
 }) => {
   const styles = useStyles();
+  const { colors } = useTheme();
   const { revealAllTotp, revealTotp, copyTotpValue } = useVaultActions();
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const lockVersion = useVaultState((s) => s.lockVersion);
@@ -278,7 +280,7 @@ const CodesList: React.FC<Props> = ({
     );
   } else if (entries.length === 0) {
     empty = (
-      <EmptyState icon="search-outline" title="No matches" body={`No 2FA code matches "${query.trim()}".`}>
+      <EmptyState icon="search-outline" title="No matches" body={`No 2FA code matches “${query.trim()}”.`}>
         <Button title="Clear search" variant="secondary" onPress={onClearSearch} />
       </EmptyState>
     );
@@ -304,7 +306,14 @@ const CodesList: React.FC<Props> = ({
       keyExtractor={(item) => item.id}
       extraData={now}
       ListHeaderComponent={header ?? undefined}
-      ListEmptyComponent={empty ?? <View style={styles.waiting} accessibilityLabel="Loading codes" />}
+      ListEmptyComponent={
+        empty ?? (
+          <View style={styles.waiting} accessible accessibilityLabel="Showing your codes…" accessibilityLiveRegion="polite">
+            <ActivityIndicator color={colors.accent} />
+            <Text style={styles.waitingText}>Showing your codes…</Text>
+          </View>
+        )
+      }
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
       contentInsetAdjustmentBehavior="automatic"
@@ -343,5 +352,6 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
   title: { ...textStyles.body, fontWeight: '600', flexShrink: 1 },
   hidden: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8 },
   hiddenText: { ...textStyles.subhead, color: colors.textMuted },
-  waiting: { minHeight: 120 },
+  waiting: { minHeight: 120, alignItems: 'center', justifyContent: 'center', gap: 10 },
+  waitingText: { ...textStyles.subhead, color: colors.textMuted },
 }));

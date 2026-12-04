@@ -42,6 +42,11 @@ data class PendingSave(
    * the app (older captures, embedded WebViews).
    */
   val targetId: String? = null,
+  /**
+   * Signing certs of the capturing app (package -> base64url SHA-256), set with a one-tap save
+   * of a NEW login from an app, so JS stores them as the entry's `appCerts`.
+   */
+  val appCerts: Map<String, List<String>>? = null,
 )
 
 data class UsageEvent(val id: String, val at: Long)
@@ -75,7 +80,13 @@ class AutofillStore internal constructor(
     private const val TOTP_PREFIX = "totp."
     private const val PENDING_PREFIX = "pending."
     private const val KEY_PENDING_INDEX = "pending_index"
+    /** Soft cap: review-only captures are evicted (oldest first) beyond this. */
     private const val MAX_PENDING = 20
+    /**
+     * Hard cap: one-tap saves (their native credential depends on them; applied on the next app
+     * open) may exceed the soft cap up to here. Only then is a capture refused.
+     */
+    internal const val MAX_PENDING_HARD = 100
     private const val KEY_PASSKEYS = "passkey_index"
     private const val PK_PREFIX = "pk."
 
@@ -88,6 +99,8 @@ class AutofillStore internal constructor(
     private const val KEY_VERIFIED = "verified_apps"
     private const val MAX_VERIFIED = 200
     private const val KEY_RESYNC = "needs_resync"
+    private const val KEY_EXCLUSIONS = "save_exclusions"
+    private const val MAX_EXCLUSIONS = 500
 
     @Volatile private var instance: AutofillStore? = null
 
@@ -109,6 +122,9 @@ class AutofillStore internal constructor(
    * index write and on wipe.
    */
   @Volatile private var cachedIndex: List<StoredMeta>? = null
+
+  /** Decrypted "never save for" list (which sites the user visits). Dropped on every write and on wipe. */
+  @Volatile private var cachedExclusions: List<String>? = null
 
   /** Decrypted passkey metadata (never private keys). Dropped on every passkey write and on wipe. */
   @Volatile private var cachedPasskeys: List<StoredPasskey>? = null
@@ -152,6 +168,7 @@ class AutofillStore internal constructor(
   }
 
   private fun clearCaches() {
+    cachedExclusions = null
     cachedIndex = null
     cachedPasskeys = null
   }
@@ -479,6 +496,101 @@ class AutofillStore internal constructor(
     }
   }
 
+  // ---- "Never save for this site" (encrypted like the metadata; wiped with the store) ----
+
+  /**
+   * Excluded sites and apps, typed: "web:example.com" (covers subdomains) or "app:com.foo.bar".
+   * Only affects saving; filling is unchanged. Lives in the encrypted store, so turning
+   * autofill off (store + key wiped) forgets it. A corrupt list is dropped alone.
+   */
+  private fun readExclusions(): List<String> {
+    cachedExclusions?.let { return it }
+    val enc = prefs.getString(KEY_EXCLUSIONS, null) ?: return emptyList()
+    val r = open(enc) { bytes ->
+      val arr = JSONArray(String(bytes, Charsets.UTF_8))
+      (0 until arr.length()).map { arr.getString(it) }
+    }
+    return when (r) {
+      is Opened.Ok -> r.value.also { cachedExclusions = it }
+      Opened.Corrupt -> {
+        prefs.edit().remove(KEY_EXCLUSIONS).commit()
+        cachedExclusions = null
+        emptyList()
+      }
+      Opened.KeyLost -> emptyList()
+    }
+  }
+
+  private fun writeExclusions(list: List<String>): Boolean {
+    val ed = prefs.edit()
+    if (list.isEmpty()) ed.remove(KEY_EXCLUSIONS)
+    else {
+      val arr = JSONArray()
+      list.forEach { arr.put(it) }
+      ed.putString(KEY_EXCLUSIONS, encrypt(arr.toString().toByteArray(Charsets.UTF_8)))
+    }
+    cachedExclusions = null
+    return ed.commit()
+  }
+
+  fun saveExclusions(): List<String> = synchronized(lock) {
+    try { readExclusions() } catch (_: Exception) { emptyList() }
+  }
+
+  /** Normalised typed value for a captured site, or null when there is nothing to exclude. */
+  fun exclusionKey(webDomain: String?, packageName: String?): String? {
+    if (!webDomain.isNullOrBlank()) {
+      val host = CredentialMatcher.normalizeHost(webDomain)
+      return if (host.isEmpty()) null else "web:$host"
+    }
+    if (packageName.isNullOrBlank()) return null
+    return "app:${CredentialMatcher.normalizePackage(packageName)}"
+  }
+
+  /** True when saving is switched off for this site/app (a subdomain of an excluded domain counts). */
+  fun isSaveExcluded(webDomain: String?, packageName: String?): Boolean = synchronized(lock) {
+    val key = exclusionKey(webDomain, packageName) ?: return false
+    val list = try { readExclusions() } catch (_: Exception) { return false }
+    if (key.startsWith("app:")) return key in list
+    val host = key.removePrefix("web:")
+    list.any { it.startsWith("web:") && it.removePrefix("web:").let { w -> host == w || host.endsWith(".$w") } }
+  }
+
+  /** Accepts a typed value or a bare domain. False when invalid or not written. */
+  fun addSaveExclusion(value: String): Boolean = synchronized(lock) {
+    if (!isEnabled()) return false
+    val key = normalizeExclusion(value) ?: return false
+    try {
+      val list = readExclusions()
+      if (key in list) return true
+      writeExclusions((list + key).takeLast(MAX_EXCLUSIONS))
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun addSaveExclusion(webDomain: String?, packageName: String?): Boolean =
+    exclusionKey(webDomain, packageName)?.let { addSaveExclusion(it) } ?: false
+
+  fun removeSaveExclusion(value: String): Boolean = synchronized(lock) {
+    val key = normalizeExclusion(value) ?: return false
+    try {
+      val list = readExclusions()
+      if (key !in list) return true
+      writeExclusions(list - key)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun normalizeExclusion(value: String): String? {
+    val v = value.trim()
+    return when {
+      v.startsWith("app:") -> CredentialMatcher.normalizePackage(v.removePrefix("app:")).takeIf { it.isNotEmpty() }?.let { "app:$it" }
+      else -> CredentialMatcher.normalizeHost(v.removePrefix("web:")).takeIf { it.isNotEmpty() }?.let { "web:$it" }
+    }
+  }
+
   // ---- passkeys (encrypted with the same key; metadata and private keys in separate blobs) ----
 
   private fun passkeyToJson(p: StoredPasskey) = JSONObject()
@@ -569,12 +681,27 @@ class AutofillStore internal constructor(
     }
   }
 
-  /** Adds a passkey. Throws on storage failure so the caller never reports a passkey that was not saved. */
+  /**
+   * Adds a passkey, superseding any existing passkey with the same (rpId, userHandle, binding).
+   * Writes the new `pk.<newId>` blob and updated `passkey_index` atomically before deleting any
+   * superseded `pk.<oldId>` blob, so a failed commit never drops the existing passkey.
+   * Throws on storage failure so the caller never reports a passkey that was not saved.
+   */
   fun addPasskey(meta: StoredPasskey, pkcs8: ByteArray) = synchronized(lock) {
-    val list = readPasskeys().filter { it.id != meta.id } + meta
+    val current = readPasskeys()
+    val supersededIds = current
+      .filter { it.id != meta.id && PasskeyPolicy.sameSlot(it, meta) }
+      .map { it.id }
+      .toSet()
+    val list = current.filter { it.id != meta.id && it.id !in supersededIds } + meta
     val ed = prefs.edit().putString(PK_PREFIX + meta.id, encrypt(pkcs8))
     writePasskeys(list, ed)
     commitOrThrow(ed, "passkey")
+    if (supersededIds.isNotEmpty()) {
+      val cleanEd = prefs.edit()
+      supersededIds.forEach { cleanEd.remove(PK_PREFIX + it) }
+      cleanEd.commit()
+    }
   }
 
   /** Passkeys from the JS vault (restore / re-enable). JS is the source of truth, so they count as synced. */
@@ -697,6 +824,11 @@ class AutofillStore internal constructor(
         o.optString("displayName"),
         ref.createdAt,
         o.optString("targetId").ifEmpty { null },
+        o.optJSONObject("appCerts")?.let { c ->
+          val m = LinkedHashMap<String, List<String>>()
+          c.keys().forEach { k -> c.optJSONArray(k)?.let { a -> m[k] = (0 until a.length()).map { a.getString(it) } } }
+          m.takeIf { it.isNotEmpty() }
+        },
       )
     }
     return when (r) {
@@ -723,22 +855,67 @@ class AutofillStore internal constructor(
     }
   }
 
-  fun addPendingSave(save: PendingSave) = synchronized(lock) {
+  /**
+   * Pending saves WITHOUT their passwords, oldest first. Unlike [getPendingSaves] this throws on
+   * a store read failure (the caller must not mistake "unreadable" for "empty").
+   */
+  fun listPendingSaves(): List<PendingSave> = synchronized(lock) {
+    val refs = readPendingIndex()
+    val out = ArrayList<PendingSave>()
+    val bad = ArrayList<PendingRef>()
+    refs.forEach { r -> readPending(r)?.let { out += it.copy(password = "") } ?: bad.add(r) }
+    if (bad.isNotEmpty()) {
+      val ed = prefs.edit()
+      bad.forEach { ed.remove(PENDING_PREFIX + it.id) }
+      writePendingIndex(refs.filter { r -> bad.none { it.id == r.id } }, ed)
+      ed.commit()
+    }
+    out.sortedBy { it.createdAt }
+  }
+
+  /** The captured password of one pending save; null when it is gone. Throws on a read failure. */
+  fun getPendingSavePassword(id: String): String? = synchronized(lock) {
+    val ref = readPendingIndex().firstOrNull { it.id == id } ?: return null
+    readPending(ref)?.password
+  }
+
+  /**
+   * Queues a capture. False when nothing was stored: the switch is off, the write failed, or the
+   * queue holds [MAX_PENDING_HARD] one-tap saves (their native credential depends on them, so
+   * none is evicted; beyond [MAX_PENDING] only review-only captures are evicted, oldest first).
+   * A save with an id already queued replaces it.
+   */
+  fun addPendingSave(save: PendingSave): Boolean = synchronized(lock) {
+    if (!isEnabled()) return false
     try {
       val refs = readPendingIndex()
       val ed = prefs.edit()
-      // An identical capture replaces the earlier one instead of piling up.
+      val withTarget = HashSet<String>()
+      refs.removeAll { it.id == save.id }
+      // An identical capture replaces the earlier one instead of piling up (unless that one is
+      // a one-tap save for another native credential).
       refs.toList().forEach { r ->
         val e = readPending(r)
+        if (e?.targetId != null) withTarget += r.id
         if (e != null && e.username == save.username && e.password == save.password &&
-          e.webDomain == save.webDomain && e.packageName == save.packageName
+          e.webDomain == save.webDomain && e.packageName == save.packageName &&
+          (e.targetId == null || e.targetId == save.targetId)
         ) {
-          refs.remove(r); ed.remove(PENDING_PREFIX + r.id)
+          refs.remove(r); withTarget.remove(r.id); ed.remove(PENDING_PREFIX + r.id)
         }
       }
       refs.add(PendingRef(save.id, save.createdAt))
       refs.sortBy { it.createdAt }
-      while (refs.size > MAX_PENDING) ed.remove(PENDING_PREFIX + refs.removeAt(0).id)
+      if (save.targetId != null) withTarget += save.id
+      while (refs.size > MAX_PENDING) {
+        val victim = refs.firstOrNull { it.id !in withTarget && it.id != save.id }
+        if (victim == null) {
+          if (refs.size > MAX_PENDING_HARD) return false
+          break
+        }
+        refs.remove(victim)
+        ed.remove(PENDING_PREFIX + victim.id)
+      }
       val o = JSONObject()
         .put("username", save.username)
         .put("password", save.password)
@@ -746,13 +923,17 @@ class AutofillStore internal constructor(
         .put("packageName", save.packageName ?: "")
         .put("displayName", save.displayName)
         .put("targetId", save.targetId ?: "")
+      save.appCerts?.let { c ->
+        val co = JSONObject()
+        c.forEach { (k, v) -> co.put(k, JSONArray(v)) }
+        o.put("appCerts", co)
+      }
       ed.putString(PENDING_PREFIX + save.id, encrypt(o.toString().toByteArray(Charsets.UTF_8)))
       writePendingIndex(refs, ed)
       ed.commit()
     } catch (_: Exception) {
-      // Not saved; nothing existing is dropped for a failure here.
+      false // Not saved; nothing existing is dropped for a failure here.
     }
-    Unit
   }
 
   fun discardPendingSave(id: String) = synchronized(lock) {
@@ -780,7 +961,15 @@ class AutofillStore internal constructor(
     packageName: String?,
     username: String,
     password: String,
-  ): Pair<String, Boolean> = synchronized(lock) {
+    appCerts: List<String>? = null,
+  ): Pair<String, Boolean>? = synchronized(lock) {
+    // Off means nothing is captured or retained (checked under the lock: clear() may be racing).
+    if (!isEnabled()) return null
+    val site = (webDomain ?: packageName ?: "").trim().lowercase()
+    if (site.isEmpty()) return null
+    // An app login needs its signing certs: they also make the value classify as an app.
+    val certs = if (webDomain.isNullOrBlank()) (appCerts?.filter { CredentialMatcher.isCertHash(it) }?.distinct() ?: emptyList()) else emptyList()
+    if (webDomain.isNullOrBlank() && certs.isEmpty()) return null
     val current = readIndex()
     val match = current.firstOrNull {
       it.username == username && CredentialMatcher.matches(it, webDomain, packageName)
@@ -791,12 +980,64 @@ class AutofillStore internal constructor(
       // A code-only login gains a password; nothing else changes.
       if (match.hasPassword) null else current.map { if (it.id == match.id) it.copy(hasPassword = true) else it }
     } else {
-      val site = (webDomain ?: packageName ?: "").trim().lowercase()
-      current + StoredMeta(newId, label, username, if (site.isEmpty()) emptyList() else listOf(site))
+      val certMap = if (webDomain.isNullOrBlank()) mapOf(CredentialMatcher.normalizePackage(site) to certs) else emptyMap()
+      current + StoredMeta(newId, label, username, listOf(site), appCerts = certMap)
     }
     list?.let { writeIndex(it, ed) }
     commitOrThrow(ed, "captured login")
     Pair(match?.id ?: newId, match != null)
+  }
+
+  enum class Capture { SAVED, UPDATED, REVIEW, DISABLED, FAILED }
+
+  /**
+   * One-tap save that never reports success without its pending save (the record JS needs to
+   * copy the login into the vault): the pending save is written FIRST, then the native
+   * credential; if that write fails the pending save is turned into a review one (no target).
+   * [Capture.FAILED] means nothing usable was stored; [Capture.DISABLED] that the switch is off.
+   */
+  fun saveCapturedWithPending(
+    newId: String,
+    pendingId: String,
+    label: String,
+    webDomain: String?,
+    packageName: String?,
+    username: String,
+    password: String,
+    appCerts: List<String>?,
+    display: String,
+  ): Capture = synchronized(lock) {
+    if (!isEnabled()) return Capture.DISABLED
+    val now = System.currentTimeMillis()
+    fun pending(target: String?, certs: Map<String, List<String>>?) =
+      PendingSave(pendingId, username, password, webDomain, packageName, display, now, target, certs)
+    fun review(certs: Map<String, List<String>>?): Capture =
+      if (addPendingSave(pending(null, certs))) Capture.REVIEW else if (!isEnabled()) Capture.DISABLED else Capture.FAILED
+
+    val site = (webDomain ?: packageName ?: "").trim().lowercase()
+    val certs = if (webDomain.isNullOrBlank()) (appCerts?.filter { CredentialMatcher.isCertHash(it) }?.distinct() ?: emptyList()) else emptyList()
+    val isApp = webDomain.isNullOrBlank()
+    val reviewCerts = if (isApp && certs.isNotEmpty() && packageName != null) {
+      mapOf(CredentialMatcher.normalizePackage(packageName) to certs)
+    } else null
+    if (site.isEmpty() || (isApp && certs.isEmpty())) return review(reviewCerts)
+    val match = try {
+      readIndex().firstOrNull { it.username == username && CredentialMatcher.matches(it, webDomain, packageName) }
+    } catch (_: Exception) {
+      return review(reviewCerts)
+    }
+    val target = match?.id ?: newId
+    if (!addPendingSave(pending(target, if (match == null) reviewCerts else null))) {
+      return if (!isEnabled()) Capture.DISABLED else Capture.FAILED
+    }
+    val saved = try {
+      saveCaptured(newId, label, webDomain, packageName, username, password, appCerts)
+    } catch (_: Exception) {
+      null
+    }
+    if (saved != null) return if (saved.second) Capture.UPDATED else Capture.SAVED
+    // No native copy: the same record (same id) becomes a review capture.
+    return review(reviewCerts)
   }
 
   /**

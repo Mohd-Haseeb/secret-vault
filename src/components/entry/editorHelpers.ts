@@ -1,4 +1,30 @@
-import { EntryKind } from '../../types';
+import type { TextInputProps } from 'react-native';
+import { EntryField, EntryKind } from '../../types';
+import { ENTRY_TEMPLATES } from '../../vault/templates';
+
+/** Opt out of OS / third-party autofill so other managers don't fill our own form. */
+export const noAutofill: Pick<TextInputProps, 'autoComplete' | 'importantForAutofill'> = {
+  autoComplete: 'off',
+  importantForAutofill: 'no',
+};
+
+/** Keys defined by any built-in entry template (non-secret and secret). */
+export const ALL_TEMPLATE_FIELD_KEYS = new Set(
+  Object.values(ENTRY_TEMPLATES).flatMap((t) => t.fields.map((f) => f.key)),
+);
+
+export const ALL_TEMPLATE_SECRET_KEYS = new Set(
+  Object.values(ENTRY_TEMPLATES).flatMap((t) => t.secretFields.map((f) => f.key)),
+);
+
+/** Keeps custom fields (and current template fields) while dropping stale template keys from another kind. */
+export function isCustomOrTemplateField(
+  key: string,
+  currentTemplateKeys: ReadonlySet<string>,
+  allTemplateKeys: ReadonlySet<string>,
+): boolean {
+  return currentTemplateKeys.has(key) || key.startsWith('custom_') || !allTemplateKeys.has(key);
+}
 
 /** Editor inputs that can block a save, in the order they appear on screen. */
 export type EditorIssueField = 'label' | 'secret' | 'ssid' | 'website' | 'totp';

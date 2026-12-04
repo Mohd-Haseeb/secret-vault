@@ -98,6 +98,39 @@ export const ENTRY_TEMPLATES: Record<EntryKind, EntryTemplate> = {
     fields: [{ key: 'keyId', label: 'Key ID / client ID' }],
     secretFields: [],
   },
+  sshKey: {
+    kind: 'sshKey',
+    title: 'SSH key',
+    icon: 'terminal-outline',
+    primaryLabel: 'Private key / recovery codes',
+    primaryMultiline: true,
+    primaryIsPassword: false,
+    showUsername: true,
+    showWebsites: true,
+    showTotp: false,
+    fields: [
+      { key: 'publicKey', label: 'Public key' },
+      { key: 'fingerprint', label: 'Fingerprint' },
+    ],
+    secretFields: [{ key: 'passphrase', label: 'Key passphrase' }],
+  },
+  bank: {
+    kind: 'bank',
+    title: 'Bank account',
+    icon: 'business-outline',
+    primaryLabel: 'Account number / IBAN',
+    primaryMultiline: false,
+    primaryIsPassword: false,
+    showUsername: false,
+    showWebsites: true,
+    showTotp: false,
+    fields: [
+      { key: 'holder', label: 'Account holder' },
+      { key: 'bankName', label: 'Bank name' },
+      { key: 'routing', label: 'Routing / SWIFT / BIC' },
+    ],
+    secretFields: [{ key: 'pin', label: 'PIN', keyboard: 'number-pad' }],
+  },
   note: {
     kind: 'note',
     title: 'Secure note',
@@ -142,7 +175,16 @@ export const ENTRY_TEMPLATES: Record<EntryKind, EntryTemplate> = {
 };
 
 /** Kinds the user can create (editor type picker, "New" menu). Passkeys are not among them. */
-export const ENTRY_KIND_ORDER: EntryKind[] = ['login', 'card', 'wifi', 'apiKey', 'note', 'secret'];
+export const ENTRY_KIND_ORDER: EntryKind[] = [
+  'login',
+  'card',
+  'wifi',
+  'apiKey',
+  'sshKey',
+  'bank',
+  'note',
+  'secret',
+];
 
 /** Kinds that appear in the vault list's type filter. */
 export const ENTRY_KIND_FILTER_ORDER: EntryKind[] = [...ENTRY_KIND_ORDER, 'passkey'];

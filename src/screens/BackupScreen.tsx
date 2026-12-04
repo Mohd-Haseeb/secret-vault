@@ -1,34 +1,100 @@
+import { useFocusEffect } from '@react-navigation/native';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
-import FadeIn from '../components/app/FadeIn';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyboardAvoidingView, ScrollView, Text, TextInput, View } from 'react-native';
+import { hasNativeArgon2id } from '../../modules/vault-autofill';
+import type { BackupVerifyResult } from '../backup/verify';
+import { MIN_BACKUP_PASSWORD_LENGTH } from '../backup/constants';
 import AutoBackupSection, { ExpandChevron } from '../components/app/AutoBackupSection';
+import FadeIn from '../components/app/FadeIn';
 import StrengthMeter from '../components/app/StrengthMeter';
-import { Button, Callout, haptics, ListRow, Section, TextField } from '../components/ui';
+import { useBackupPasswordForm } from '../components/app/useBackupPasswordForm';
+import {
+  Button,
+  Callout,
+  haptics,
+  ListRow,
+  Section,
+  SegmentedControl,
+  TextField,
+} from '../components/ui';
 import { animateNextLayout } from '../components/ui/motion';
 import { RootStackParamList } from '../navigation/types';
 import { layout } from '../theme';
 import { makeStyles } from '../theming';
 import { BackupImportResult } from '../types';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
-import { MIN_BACKUP_PASSWORD_LENGTH } from '../backup/constants';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Backup'>;
 
-
 /** Which collapsible form is open; at most one, so one primary button shows at a time. */
 type OpenForm = 'auto' | 'export' | null;
+type BackupKdf = 'pbkdf2' | 'argon2id';
+type VerifySuccessExtras = { version?: number; kdf?: string };
+
+const KDF_OPTIONS: { value: BackupKdf; label: string }[] = [
+  { value: 'pbkdf2', label: 'Standard (PBKDF2)' },
+  { value: 'argon2id', label: 'Stronger (Argon2id)' },
+];
+
+function verifyFailureTitle(reason: Exclude<BackupVerifyResult, { ok: true }>['reason']): string {
+  switch (reason) {
+    case 'wrong-password':
+      return 'Wrong password, or the file is damaged';
+    case 'unsupported-version':
+      return 'Made by a newer version of Secret Vault';
+    case 'damaged':
+      return 'The file opened but its contents are damaged';
+    default:
+      return 'That isn’t a Secret Vault backup';
+  }
+}
+
+function formatBackupDate(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { dateStyle: 'medium' });
+}
+
+function verifySuccessBody(
+  verified: Extract<BackupVerifyResult, { ok: true }> & VerifySuccessExtras,
+): string {
+  const date = formatBackupDate(verified.exportedAt);
+  const kdfLabel =
+    verified.kdf === 'argon2id'
+      ? 'Argon2id'
+      : verified.kdf === 'pbkdf2'
+        ? 'PBKDF2'
+        : verified.kdf;
+  const formatMeta = [
+    verified.version !== undefined ? `v${verified.version}` : null,
+    kdfLabel ?? null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return `${verified.entryCount} ${verified.entryCount === 1 ? 'entry' : 'entries'}${
+    date ? `, made ${date}` : ''
+  }${formatMeta ? ` (${formatMeta})` : ''}. Nothing was restored.`;
+}
 
 const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
   const styles = useStyles();
-  const { exportBackup, importBackup, discardExportedBackup, noteLeavingApp } = useVaultActions();
+  const {
+    exportBackup,
+    importBackup,
+    verifyBackupFile,
+    discardExportedBackup,
+    noteLeavingApp,
+    scanOrphanedSecrets,
+    recoverOrphanedSecrets,
+  } = useVaultActions();
   const headerHeight = useHeaderHeight();
-  // `section: 'restore'` (empty vault → "Restore from a backup") puts Restore first.
   const restoreFirst = route.params?.section === 'restore';
   const entryCount = useVaultState((s) => s.entries.length);
+  const loadError = useVaultState((s) => s.loadError);
+  const sessionLocked = useVaultState((s) => s.sessionLocked);
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [openForm, setOpenForm] = useState<OpenForm>(null);
   const setAutoFormOpen = useCallback(
@@ -36,16 +102,36 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
     [],
   );
   const confirmRef = useRef<React.ComponentRef<typeof TextInput>>(null);
-  const [pw, setPw] = useState('');
-  const [pwBlurred, setPwBlurred] = useState(false);
-  const [confirm, setConfirm] = useState('');
+  const form = useBackupPasswordForm();
+  const { pw, confirm, setPw, setConfirm, clear: clearExportForm } = form;
+  const [kdf, setKdf] = useState<BackupKdf>('pbkdf2');
+  // Argon2id exports only with a native implementation: the JS fallback takes minutes on
+  // Hermes. Restoring and checking v2 files works either way.
+  const [argon2Available] = useState(hasNativeArgon2id);
   const [exporting, setExporting] = useState(false);
   const [file, setFile] = useState<{ uri: string; name: string } | null>(null);
   const [importPw, setImportPw] = useState('');
   const [importing, setImporting] = useState(false);
   const [importFailed, setImportFailed] = useState(false);
   const [result, setResult] = useState<BackupImportResult | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verified, setVerified] = useState<BackupVerifyResult | null>(null);
+  const [orphanCount, setOrphanCount] = useState(0);
+  const [recoveringOrphans, setRecoveringOrphans] = useState(false);
   const lockVersion = useVaultState((s) => s.lockVersion);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (sessionLocked || loadError) return undefined;
+      let cancelled = false;
+      void scanOrphanedSecrets().then((count) => {
+        if (!cancelled) setOrphanCount(typeof count === 'number' && count > 0 ? count : 0);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [scanOrphanedSecrets, sessionLocked, loadError]),
+  );
 
   // Typed backup passwords don't survive a lock (the eye toggle could show them after).
   const isFirstLockRender = useRef(true);
@@ -54,27 +140,20 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
       isFirstLockRender.current = false;
       return;
     }
-    setPw('');
-    setConfirm('');
     setImportPw('');
-    setPwBlurred(false);
+    setKdf('pbkdf2');
   }, [lockVersion]);
-  const busy = exporting || importing;
+  const busy = exporting || importing || verifying || recoveringOrphans;
 
-  // Leaving the screen (something opened on top) drops typed passwords too, like a lock.
   useEffect(
     () =>
       navigation.addListener('blur', () => {
-        setPw('');
-        setConfirm('');
+        clearExportForm();
         setImportPw('');
-        setPwBlurred(false);
       }),
-    [navigation],
+    [navigation, clearExportForm],
   );
 
-  // The picked backup is copied into the cache; remove that copy once it's no longer needed
-  // (after a restore, when another file is picked, and when leaving the screen).
   const pickedUri = useRef<string | null>(null);
   const discardPicked = useCallback(() => {
     const uri = pickedUri.current;
@@ -83,26 +162,34 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
   }, [discardExportedBackup]);
   useEffect(() => discardPicked, [discardPicked]);
 
-  const tooShort = pw.length > 0 && pw.length < MIN_BACKUP_PASSWORD_LENGTH;
-  const pwError = tooShort && (pwBlurred || confirm.length > 0) ? `Use at least ${MIN_BACKUP_PASSWORD_LENGTH} characters.` : null;
-  const confirmError =
-    confirm.length > 0 && confirm !== pw && (confirm.length >= pw.length || !pw.startsWith(confirm))
-      ? 'Passwords don’t match.'
-      : null;
-  const canExport = pw.length >= MIN_BACKUP_PASSWORD_LENGTH && pw === confirm && !busy;
+  const { pwError, confirmError } = form;
+  const canExport = form.valid && !busy;
+
+  const handleRecoverOrphans = async () => {
+    if (busy) return;
+    setRecoveringOrphans(true);
+    try {
+      const recovered = await recoverOrphanedSecrets();
+      if (typeof recovered === 'number' && recovered > 0) {
+        haptics.success();
+        const remaining = await scanOrphanedSecrets();
+        setOrphanCount(typeof remaining === 'number' && remaining > 0 ? remaining : 0);
+      }
+    } finally {
+      setRecoveringOrphans(false);
+    }
+  };
 
   const doExport = async () => {
     if (!canExport) return;
     setExporting(true);
     let uri: string | null = null;
     try {
-      // Always asks for device auth (see VaultContextValue.exportBackup).
-      uri = await exportBackup(pw);
+      uri = kdf === 'argon2id' ? await exportBackup(pw, { kdf }) : await exportBackup(pw);
       if (uri) {
         haptics.success();
         try {
           if (await Sharing.isAvailableAsync()) {
-            // Choosing where to save is a deliberate trip out of the app: lock grace.
             noteLeavingApp();
             await Sharing.shareAsync(uri, {
               mimeType: 'application/octet-stream',
@@ -115,10 +202,11 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
         }
       }
     } finally {
-      if (uri) await discardExportedBackup(uri);
-      setPw('');
-      setConfirm('');
-      setPwBlurred(false);
+      if (uri) {
+        await discardExportedBackup(uri);
+        clearExportForm();
+        setKdf('pbkdf2');
+      }
       setExporting(false);
       if (uri) setOpenForm((current) => (current === 'export' ? null : current));
     }
@@ -126,15 +214,13 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
 
   const toggleExport = () => {
     animateNextLayout('expand');
-    setPw('');
-    setConfirm('');
-    setPwBlurred(false);
+    clearExportForm();
+    setKdf('pbkdf2');
     setOpenForm((current) => (current === 'export' ? null : 'export'));
   };
 
   const picking = useRef(false);
   const pick = async () => {
-    // A second tap while the picker is opening would make it throw ("picking in progress").
     if (picking.current || busy) return;
     picking.current = true;
     try {
@@ -145,6 +231,7 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
         pickedUri.current = res.assets[0].uri;
         setFile({ uri: res.assets[0].uri, name: res.assets[0].name });
         setResult(null);
+        setVerified(null);
         setImportFailed(false);
       }
     } catch {
@@ -175,6 +262,21 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
     }
   };
 
+  const doVerify = async () => {
+    if (!file || !importPw || busy) return;
+    setVerifying(true);
+    setVerified(null);
+    setImportFailed(false);
+    try {
+      const r = await verifyBackupFile(file.uri, importPw);
+      if (r.ok) haptics.success();
+      else haptics.warning();
+      setVerified(r);
+    } finally {
+      setVerifying(false);
+    }
+  };
+
   const summary = result
     ? [
         `Imported ${result.imported} ${result.imported === 1 ? 'entry' : 'entries'}`,
@@ -182,6 +284,19 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
         `renamed ${result.renamed}`,
       ].join(', ') + '.'
     : null;
+
+  const orphanCallout =
+    orphanCount > 0 ? (
+      <Callout
+        key="orphans"
+        tone="info"
+        title={`Found ${orphanCount} unindexed ${orphanCount === 1 ? 'secret' : 'secrets'} from an earlier repair`}
+        body="These secrets are still stored on this device and can be added back to your vault."
+        actionLabel={recoveringOrphans ? 'Recovering…' : 'Recover entries'}
+        onAction={() => void handleRecoverOrphans()}
+        style={styles.callout}
+      />
+    ) : null;
 
   const exportSection = (
     <Section
@@ -215,11 +330,27 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
             title="A backup holds every secret"
             body="Anyone with this file and its password can read every secret in your vault, including 2FA keys and password history. Keep both safe. Secret Vault can’t recover a forgotten backup password."
           />
+          {argon2Available ? (
+            <View style={styles.kdfBox}>
+              <Text style={styles.fieldLabel}>Key derivation</Text>
+              <SegmentedControl
+                options={KDF_OPTIONS}
+                value={kdf}
+                onChange={setKdf}
+                accessibilityLabel="Key derivation"
+              />
+              <Text style={styles.kdfHelper}>
+                {kdf === 'argon2id'
+                  ? 'Argon2id (v2 backup) gives stronger protection against guessing attacks.'
+                  : 'PBKDF2 (v1 backup) works with all versions of Secret Vault.'}
+              </Text>
+            </View>
+          ) : null}
           <TextField
             label="Backup password"
             value={pw}
             onChangeText={setPw}
-            onBlur={() => setPwBlurred(true)}
+            onBlur={form.onPwBlur}
             secureToggle
             autoCapitalize="none"
             autoCorrect={false}
@@ -291,6 +422,7 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
             onChangeText={(v) => {
               setImportPw(v);
               setImportFailed(false);
+              setVerified(null);
             }}
             secureToggle
             autoCapitalize="none"
@@ -311,7 +443,6 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
           <Button
             title={importing ? 'Decrypting…' : 'Restore'}
             icon="refresh-outline"
-            // Primary only when no other form is open (one primary per screen).
             variant={openForm === null ? 'primary' : 'secondary'}
             onPress={() => void doImport()}
             disabled={!importPw || busy}
@@ -319,6 +450,24 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
             size={openForm === null ? 'lg' : 'md'}
             fullWidth
           />
+          <Button
+            title={verifying ? 'Checking…' : 'Check file without restoring'}
+            icon="checkmark-circle-outline"
+            variant="secondary"
+            onPress={() => void doVerify()}
+            disabled={!importPw || busy}
+            loading={verifying}
+            fullWidth
+          />
+          {verified ? (
+            <View accessibilityLiveRegion="polite">
+              <Callout
+                tone={verified.ok ? 'success' : 'warning'}
+                title={verified.ok ? 'Backup is readable' : verifyFailureTitle(verified.reason)}
+                body={verified.ok ? verifySuccessBody(verified) : undefined}
+              />
+            </View>
+          ) : null}
         </View>
       ) : null}
     </Section>
@@ -328,7 +477,6 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
     <View
       key="result"
       style={styles.result}
-      // Bring the result into view: Restore can sit below the fold.
       onLayout={(e) => {
         const y = e.nativeEvent.layout.y;
         scrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true });
@@ -349,12 +497,18 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
   ) : null;
 
   const autoSection = (
-    <AutoBackupSection key="auto" formOpen={openForm === 'auto'} onFormOpenChange={setAutoFormOpen} />
+    <AutoBackupSection
+      key="auto"
+      startWithCheck={route.params?.section === 'check'}
+      formOpen={openForm === 'auto'}
+      onFormOpenChange={setAutoFormOpen}
+    />
   );
 
   return (
     <KeyboardAvoidingView style={styles.screen} behavior="padding" keyboardVerticalOffset={headerHeight}>
       <ScrollView ref={scrollRef} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        {orphanCallout}
         {restoreFirst
           ? [restoreSection, resultCallout, autoSection, exportSection]
           : [autoSection, exportSection, restoreSection, resultCallout]}
@@ -375,7 +529,11 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
     paddingTop: layout.gutter,
     paddingBottom: 48,
   },
+  callout: { marginBottom: layout.sectionGap },
   result: { marginBottom: layout.sectionGap },
   form: { gap: 14, padding: 16 },
+  kdfBox: { gap: 6 },
+  fieldLabel: { ...textStyles.footnote, fontWeight: '600', color: colors.textSoft, paddingHorizontal: 4 },
+  kdfHelper: { ...textStyles.footnote, paddingHorizontal: 4 },
   muted: { ...textStyles.footnote, color: colors.textMuted, textAlign: 'center' },
 }));

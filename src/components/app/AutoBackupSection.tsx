@@ -1,15 +1,17 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Text, TextInput, View } from 'react-native';
+import { Text, TextInput, View } from 'react-native';
 import { setUiNumber } from '../../storage/uiPrefs';
 import { layout } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
 import { autoBackupSummary } from '../../vault/autoBackupText';
+import { useBackupReminder } from '../../vault/useBackupReminder';
 import { useVaultActions, useVaultState } from '../../vault/VaultProvider';
-import { Button, Callout, haptics, ListRow, Section, TextField } from '../ui';
+import { Button, Callout, haptics, ListRow, Section, TextField, useConfirm } from '../ui';
 import { animateNextLayout } from '../ui/motion';
 import StrengthMeter from './StrengthMeter';
 import { MIN_BACKUP_PASSWORD_LENGTH } from '../../backup/constants';
+import { useBackupPasswordForm } from './useBackupPasswordForm';
 
 const NUDGE_SNOOZE_AFTER_OFF_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -27,10 +29,12 @@ type Props = {
    */
   formOpen: boolean;
   onFormOpenChange: (open: boolean) => void;
+  /** Open the "Check backup password" form on arrival (from the reminder banner). */
+  startWithCheck?: boolean;
 };
 
 /** "Automatic backups" on the Backup screen: status, setup flow and management. */
-const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
+const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange, startWithCheck }) => {
   const styles = useStyles();
   const status = useVaultState((s) => s.autoBackup);
   const lockVersion = useVaultState((s) => s.lockVersion);
@@ -39,12 +43,19 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
     setAutoBackupPassword,
     setAutoBackupEnabled,
     runAutoBackupNow,
+    checkAutoBackupPassword,
   } = useVaultActions();
+  const reminder = useBackupReminder();
+  const confirmAlert = useConfirm();
+  const [checkOpen, setCheckOpen] = useState(startWithCheck === true);
+  const [checkPw, setCheckPw] = useState('');
+  const [checking, setChecking] = useState(false);
+  /** null = not checked yet. `unavailable`: no stored key or it couldn't be read. */
+  const [checkResult, setCheckResult] = useState<'match' | 'no-match' | 'unavailable' | null>(null);
   const confirmRef = useRef<React.ComponentRef<typeof TextInput>>(null);
-  const [pw, setPw] = useState('');
-  const [pwBlurred, setPwBlurred] = useState(false);
-  const [confirm, setConfirm] = useState('');
-  const [busy, setBusy] = useState<'folder' | 'setup' | 'run' | null>(null);
+  const form = useBackupPasswordForm();
+  const { pw, confirm, setPw, setConfirm, onPwBlur, pwError, confirmError } = form;
+  const [busy, setBusy] = useState<'folder' | 'setup' | 'run' | 'toggle' | null>(null);
 
   const isFirstLockRender = useRef(true);
   useEffect(() => {
@@ -52,9 +63,8 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
       isFirstLockRender.current = false;
       return;
     }
-    setPw('');
-    setConfirm('');
-    setPwBlurred(false);
+    // The password form clears itself on lock (useBackupPasswordForm).
+    setCheckPw('');
   }, [lockVersion]);
 
   const manage = status.enabled && status.configured;
@@ -62,20 +72,9 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
   const changingPassword = manage && formOpen;
   const folderStep = !status.hasFolder; // Android needs a pick; iOS resolves immediately.
 
-  const tooShort = pw.length > 0 && pw.length < MIN_BACKUP_PASSWORD_LENGTH;
-  const pwError =
-    tooShort && (pwBlurred || confirm.length > 0) ? `Use at least ${MIN_BACKUP_PASSWORD_LENGTH} characters.` : null;
-  const confirmError =
-    confirm.length > 0 && confirm !== pw && (confirm.length >= pw.length || !pw.startsWith(confirm))
-      ? 'Passwords don’t match.'
-      : null;
-  const canSubmit = pw.length >= MIN_BACKUP_PASSWORD_LENGTH && pw === confirm && !busy;
+  const canSubmit = form.valid && !busy;
 
-  const resetForm = () => {
-    setPw('');
-    setConfirm('');
-    setPwBlurred(false);
-  };
+  const resetForm = form.clear;
 
   const setFormOpen = (open: boolean) => {
     animateNextLayout('expand');
@@ -125,6 +124,38 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
     }
   };
 
+  const toggleCheck = () => {
+    animateNextLayout('expand');
+    setCheckPw('');
+    setCheckResult(null);
+    setCheckOpen((open) => !open);
+  };
+
+  const runCheck = async () => {
+    if (!checkPw || checking) return;
+    setChecking(true);
+    setCheckResult(null);
+    try {
+      const ok = await checkAutoBackupPassword(checkPw);
+      if (ok === null) {
+        setCheckResult('unavailable');
+        haptics.warning();
+        return;
+      }
+      setCheckResult(ok ? 'match' : 'no-match');
+      if (ok) {
+        haptics.success();
+        reminder.markChecked();
+      } else {
+        haptics.warning();
+      }
+    } finally {
+      // The typed password never outlives the check.
+      setCheckPw('');
+      setChecking(false);
+    }
+  };
+
   const runNow = async () => {
     if (busy) return;
     setBusy('run');
@@ -137,30 +168,33 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
   };
 
   const toggle = (next: boolean) => {
+    if (busy) return;
     if (next) {
-      void setAutoBackupEnabled(true);
+      setBusy('toggle');
+      void setAutoBackupEnabled(true).finally(() => setBusy(null));
       if (!status.configured && !formOpen) setFormOpen(true);
       return;
     }
-    Alert.alert(
-      'Turn off backups?',
-      'Secret Vault will stop backing up and delete the backup key from this phone. Files already in your backup folder stay and still open with your backup password. Without backups, losing this phone means losing your vault.',
-      [
-        { text: 'Keep on', style: 'cancel' },
-        {
-          text: 'Turn off',
-          style: 'destructive',
-          onPress: () => {
-            resetForm();
-            onFormOpenChange(false);
-            void setAutoBackupEnabled(false).then(() => {
-              // Someone who turned backups off on purpose shouldn't be nagged for a year.
-              void setUiNumber('backupNudgeSnoozedUntil', Date.now() + NUDGE_SNOOZE_AFTER_OFF_MS);
-            });
-          },
-        },
-      ],
-    );
+    confirmAlert({
+      title: 'Turn off backups?',
+      message:
+        'Secret Vault will stop backing up and delete the backup key from this phone. Files already in your backup folder stay and still open with your backup password. Without backups, losing this phone means losing your vault.',
+      cancelText: 'Keep on',
+      confirmText: 'Turn off',
+      destructive: true,
+      onConfirm: () => {
+        if (busy) return;
+        resetForm();
+        onFormOpenChange(false);
+        setBusy('toggle');
+        void setAutoBackupEnabled(false)
+          .then(() => {
+            // Someone who turned backups off on purpose shouldn’t be nagged for a year.
+            void setUiNumber('backupNudgeSnoozedUntil', Date.now() + NUDGE_SNOOZE_AFTER_OFF_MS);
+          })
+          .finally(() => setBusy(null));
+      },
+    });
   };
 
   const footer = manage
@@ -176,6 +210,20 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
           body="Your latest changes aren’t backed up yet."
           actionLabel="Back up now"
           onAction={() => void runNow()}
+          style={styles.callout}
+        />
+      ) : null}
+
+      {manage && reminder.due ? (
+        <Callout
+          icon="key-outline"
+          title="Do you still remember your backup password?"
+          body="Secret Vault can’t recover it. A quick check now is better than finding out after a lost phone."
+          actionLabel="Check it now"
+          onAction={() => {
+            if (!checkOpen) toggleCheck();
+          }}
+          onDismiss={reminder.snooze}
           style={styles.callout}
         />
       ) : null}
@@ -221,6 +269,18 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
         )}
         {manage ? (
           <ListRow
+            icon="checkmark-circle-outline"
+            title="Check backup password"
+            subtitle="Make sure you still remember it"
+            chevron={false}
+            trailing={<ExpandChevron open={checkOpen} />}
+            accessibilityHint={checkOpen ? 'Hides the check form' : 'Shows the check form'}
+            onPress={toggleCheck}
+            disabled={!!busy || checking}
+          />
+        ) : null}
+        {manage ? (
+          <ListRow
             icon="key-outline"
             title="Change backup password"
             subtitle="Only new backups use it; older files keep their old password"
@@ -244,6 +304,61 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
         )}
       </Section>
 
+      {manage && checkOpen ? (
+        <Section footer="Nothing is stored or changed. This only compares what you type with the key on this phone.">
+          <View style={styles.form}>
+            <TextField
+              label="Backup password"
+              value={checkPw}
+              onChangeText={(v) => {
+                setCheckPw(v);
+                setCheckResult(null);
+              }}
+              secureToggle
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="off"
+              textContentType="none"
+              importantForAutofill="no"
+              editable={!checking}
+              returnKeyType="done"
+              onSubmitEditing={() => void runCheck()}
+              accessibilityLabel="Backup password to check"
+            />
+            {checkResult ? (
+              <View accessibilityLiveRegion="polite">
+                <Callout
+                  tone={checkResult === 'match' ? 'success' : checkResult === 'no-match' ? 'warning' : 'danger'}
+                  title={
+                    checkResult === 'match'
+                      ? 'Correct'
+                      : checkResult === 'no-match'
+                        ? 'That’s not the password your backups use'
+                        : 'Couldn’t check right now'
+                  }
+                  body={
+                    checkResult === 'no-match'
+                      ? 'Try again. If you can’t remember it, change the backup password so new backups use one you know.'
+                      : checkResult === 'unavailable'
+                        ? 'The backup key couldn’t be read. Try again, or set the backup password again.'
+                        : undefined
+                  }
+                />
+              </View>
+            ) : null}
+            <Button
+              title={checking ? 'Checking…' : 'Check password'}
+              icon="checkmark-outline"
+              variant="secondary"
+              onPress={() => void runCheck()}
+              disabled={!checkPw || checking}
+              loading={checking}
+              fullWidth
+            />
+          </View>
+        </Section>
+      ) : null}
+
       {showPasswordForm ? (
         <Section
           footer="You’ll confirm with your fingerprint, face or screen lock once. The password itself isn’t stored; only a key made from it is kept on this phone."
@@ -258,7 +373,7 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange }) => {
               label={changingPassword ? 'New backup password' : 'Backup password'}
               value={pw}
               onChangeText={setPw}
-              onBlur={() => setPwBlurred(true)}
+              onBlur={onPwBlur}
               secureToggle
               autoCapitalize="none"
               autoCorrect={false}

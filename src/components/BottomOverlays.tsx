@@ -64,7 +64,7 @@ const BottomOverlays: React.FC<Props> = ({ navigationRef }) => {
         style={[styles.container, sides, { top: insets.top + headerHeight + GAP }]}
       >
         <View style={styles.inner}>
-          <StatusToast />
+          <StatusToast navigationRef={navigationRef} />
         </View>
       </View>
       <View

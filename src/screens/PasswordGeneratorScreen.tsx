@@ -1,17 +1,19 @@
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import * as Clipboard from 'expo-clipboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
-import { copySensitiveText } from '../../modules/vault-autofill';
 import FadeIn from '../components/app/FadeIn';
-import GeneratorPanel from '../components/app/GeneratorPanel';
+import GeneratorPanel, { GENERATOR_MODE_OPTIONS, PassphrasePanel } from '../components/app/GeneratorPanel';
 import StrengthMeter from '../components/app/StrengthMeter';
-import { Button, haptics, Section } from '../components/ui';
+import { Button, haptics, SegmentedControl, Section } from '../components/ui';
 import { motion } from '../components/ui/motion';
 import { RootStackParamList } from '../navigation/types';
 import {
+  GeneratorMode,
   getCachedGeneratorOptions,
+  getCachedPassphrasePrefs,
   loadGeneratorOptions,
+  loadPassphrasePrefs,
+  savePassphrasePrefs,
   sameGeneratorOptions,
   saveGeneratorOptions,
 } from '../storage/generatorPrefs';
@@ -22,9 +24,9 @@ import {
   createEmptyDraft,
   generatePassword,
   getClipboardTimeoutLabel,
-  getClipboardTimeoutMs,
 } from '../vault/vaultHelpers';
-import { useVaultState } from '../vault/VaultProvider';
+import { generatePassphrase, passphraseEntropyBits, PassphraseOptions } from '../vault/passphrase';
+import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'PasswordGenerator'>;
 
@@ -40,14 +42,23 @@ function segments(password: string): { text: string; kind: 'letter' | 'digit' | 
   return out;
 }
 
+
 const PasswordGeneratorScreen: React.FC<Props> = ({ navigation }) => {
   const styles = useStyles();
   // Last-used options (remembered between uses; no password is ever stored).
   const [options, setOptions] = useState<PasswordOptions>(getCachedGeneratorOptions);
-  const [password, setPassword] = useState(() => generatePassword(options));
+  const [mode, setMode] = useState<GeneratorMode>(() => getCachedPassphrasePrefs().mode);
+  const [phraseOptions, setPhraseOptions] = useState<PassphraseOptions>(() => getCachedPassphrasePrefs().passphrase);
+  const make = useCallback(
+    (m: GeneratorMode, pw: PasswordOptions, ph: PassphraseOptions) =>
+      m === 'passphrase' ? generatePassphrase(ph) : generatePassword(pw),
+    [],
+  );
+  const [password, setPassword] = useState(() => make(mode, options, phraseOptions));
   const clipboardTimeout = useVaultState((s) => s.settings.clipboardTimeout);
+  const lockVersion = useVaultState((s) => s.lockVersion);
+  const { copyText } = useVaultActions();
   const [copied, setCopied] = useState(false);
-  const [copiedSensitive, setCopiedSensitive] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -60,48 +71,82 @@ const PasswordGeneratorScreen: React.FC<Props> = ({ navigation }) => {
   // First use this session: the saved options arrive after the first render.
   const touchedRef = useRef(false);
   const initialOptions = useRef(options);
+  const modeRef = useRef(mode);
+  const phraseRef = useRef(phraseOptions);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  modeRef.current = mode;
+  phraseRef.current = phraseOptions;
   useEffect(() => {
     let active = true;
     void loadGeneratorOptions().then((saved) => {
       if (!active || touchedRef.current || sameGeneratorOptions(saved, initialOptions.current)) return;
       setOptions(saved);
-      setPassword(generatePassword(saved));
+      setPassword(make(modeRef.current, saved, phraseRef.current));
+    });
+    void loadPassphrasePrefs().then((saved) => {
+      if (!active || touchedRef.current) return;
+      if (saved.mode === modeRef.current && JSON.stringify(saved.passphrase) === JSON.stringify(phraseRef.current)) return;
+      setMode(saved.mode);
+      setPhraseOptions(saved.passphrase);
+      setPassword(make(saved.mode, initialOptions.current, saved.passphrase));
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [make]);
+
+  // A generated value must not survive a lock: make a fresh one on unlock.
+  const lastLockVersion = useRef(lockVersion);
+  useEffect(() => {
+    if (lastLockVersion.current === lockVersion) return;
+    lastLockVersion.current = lockVersion;
+    setPassword(make(modeRef.current, optionsRef.current, phraseRef.current));
+    setCopied(false);
+  }, [lockVersion, make]);
 
   const changeOptions = (next: PasswordOptions) => {
     touchedRef.current = true;
     void saveGeneratorOptions(next);
     setOptions(next);
-    setPassword(generatePassword(next));
+    setPassword(make(mode, next, phraseOptions));
+    setCopied(false);
+  };
+  const changePhraseOptions = (next: PassphraseOptions) => {
+    touchedRef.current = true;
+    void savePassphrasePrefs({ mode, passphrase: next });
+    setPhraseOptions(next);
+    setPassword(make(mode, options, next));
+    setCopied(false);
+  };
+  const changeMode = (next: GeneratorMode) => {
+    if (next === mode) return;
+    touchedRef.current = true;
+    void savePassphrasePrefs({ mode: next, passphrase: phraseOptions });
+    setMode(next);
+    setPassword(make(next, options, phraseOptions));
     setCopied(false);
   };
   const regenerate = useCallback(() => {
     haptics.light();
-    setPassword(generatePassword(options));
+    setPassword(make(mode, options, phraseOptions));
     setCopied(false);
-  }, [options]);
+  }, [make, mode, options, phraseOptions]);
 
   const copy = async () => {
-    // Same protection as copied secrets: hidden from the clipboard preview and
-    // cleared after the user's clipboard timeout (native on Android/iOS).
-    const clearMs = getClipboardTimeoutMs(clipboardTimeout);
-    let didCopySensitive: boolean;
+    // Same path as every copied secret (hidden preview, auto-clear on the
+    // user's timeout); never a plain clipboard write.
+    let ok = false;
     try {
-      didCopySensitive = await copySensitiveText(password, clearMs);
-      if (!didCopySensitive) {
-        await Clipboard.setStringAsync(password);
-      }
+      ok = await copyText(password, 'Password');
     } catch {
-      // Nothing was copied: no "Copied" state, just a warning buzz.
+      ok = false;
+    }
+    if (!ok) {
       haptics.warning();
       return;
     }
     haptics.success();
-    setCopiedSensitive(didCopySensitive);
     setCopied(true);
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 2500);
@@ -116,9 +161,19 @@ const PasswordGeneratorScreen: React.FC<Props> = ({ navigation }) => {
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
       <Section plain>
+        <View style={styles.modeSwitch}>
+          <SegmentedControl
+            accessibilityLabel="Generator type"
+            options={GENERATOR_MODE_OPTIONS}
+            value={mode}
+            onChange={changeMode}
+          />
+        </View>
         <View style={styles.passwordBox}>
           <FadeIn key={password} duration={motion.duration.short}>
-          <Text style={styles.password} selectable accessibilityLabel={`Generated password: ${password.split('').join(' ')}`}>
+          <Text style={styles.password} selectable accessibilityLabel={
+              mode === 'passphrase' ? `Generated passphrase: ${password}` : `Generated password: ${password.split('').join(' ')}`
+            }>
             {parts.map((part, index) => (
               <Text
                 key={index}
@@ -130,7 +185,13 @@ const PasswordGeneratorScreen: React.FC<Props> = ({ navigation }) => {
           </Text>
           </FadeIn>
         </View>
-        <StrengthMeter password={password} />
+        {mode === 'passphrase' ? (
+          <Text style={styles.entropy} accessibilityLiveRegion="polite">
+            About {Math.round(passphraseEntropyBits(phraseOptions))} bits of entropy
+          </Text>
+        ) : (
+          <StrengthMeter password={password} />
+        )}
         <View style={styles.actions}>
           <Button
             title={copied ? 'Copied' : 'Copy'}
@@ -145,22 +206,27 @@ const PasswordGeneratorScreen: React.FC<Props> = ({ navigation }) => {
             variant="secondary"
             onPress={regenerate}
             size="lg"
-            accessibilityLabel="Generate a new password"
+            accessibilityLabel={mode === 'passphrase' ? 'Generate a new passphrase' : 'Generate a new password'}
             style={styles.flex}
           />
         </View>
         <Text style={styles.hint} accessibilityLiveRegion="polite">
           {copied
-            ? copiedSensitive
-              ? `Copied. The clipboard clears in ${getClipboardTimeoutLabel(clipboardTimeout)}.`
-              : 'Copied to the clipboard. It is not cleared automatically; paste it, then copy something else.'
+            ? `Copied. The clipboard clears in ${getClipboardTimeoutLabel(clipboardTimeout)}.`
             : 'Generated on this device. Not saved anywhere until you save it as a login.'}
         </Text>
       </Section>
 
       <Section title="Options" plain>
-        <GeneratorPanel options={options} onChange={changeOptions} />
+        {mode === 'passphrase' ? (
+          <PassphrasePanel options={phraseOptions} onChange={changePhraseOptions} />
+        ) : (
+          <GeneratorPanel options={options} onChange={changeOptions} />
+        )}
       </Section>
+      {mode === 'passphrase' ? (
+        <Text style={styles.credit}>Words from the EFF large wordlist (CC BY 3.0 US, Electronic Frontier Foundation).</Text>
+      ) : null}
 
       <Button title="Save as new login" icon="key-outline" variant="tertiary" onPress={saveAsLogin} />
     </ScrollView>
@@ -201,4 +267,7 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
   actions: { flexDirection: 'row', gap: 10, marginTop: 16 },
   flex: { flex: 1 },
   hint: { ...textStyles.footnote, marginTop: 12 },
+  modeSwitch: { marginBottom: 16 },
+  entropy: { ...textStyles.caption, color: colors.textMuted, textAlign: 'center' },
+  credit: { ...textStyles.footnote, marginBottom: 16 },
 }));

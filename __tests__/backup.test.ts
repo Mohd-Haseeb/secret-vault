@@ -105,8 +105,14 @@ describe('backup crypto', () => {
     expect(() => parseBackupFile(JSON.stringify({ ...file, format: 'other' }))).toThrow(
       expect.objectContaining({ code: 'invalid-format' }),
     );
-    expect(() => parseBackupFile(JSON.stringify({ ...file, version: 2 }))).toThrow(
+    expect(() => parseBackupFile(JSON.stringify({ ...file, version: 0 }))).toThrow(
       expect.objectContaining({ code: 'unsupported-version' }),
+    );
+    expect(() => parseBackupFile(JSON.stringify({ ...file, version: 3 }))).toThrow(
+      expect.objectContaining({ code: 'unsupported-version' }),
+    );
+    expect(() => parseBackupFile(JSON.stringify({ ...file, version: 2 }))).toThrow(
+      expect.objectContaining({ code: 'invalid-format' }),
     );
     for (const iterations of [99_999, 5_000_001]) {
       expect(() =>

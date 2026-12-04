@@ -2,7 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { useIsFocused } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { canAddWifiNetwork } from '../../modules/vault-autofill';
 import FadeIn from '../components/app/FadeIn';
 import FieldRow from '../components/entry/FieldRow';
@@ -14,7 +14,7 @@ import { totpSpokenLabel } from '../components/entry/totpWindow';
 import VerifiedBadge from '../components/entry/VerifiedBadge';
 import IconButton from '../components/IconButton';
 import Monogram from '../components/Monogram';
-import { Button, Fab, haptics, ListRow, Section, Sheet } from '../components/ui';
+import { Button, Fab, haptics, ListRow, Section, Sheet, useConfirm } from '../components/ui';
 import { animateNextLayout, motion } from '../components/ui/motion';
 import { RootStackParamList } from '../navigation/types';
 import { layout, radii } from '../theme';
@@ -51,10 +51,14 @@ const KIND_NOUN: Record<EntryKind, string> = {
   card: 'card',
   wifi: 'Wi-Fi network',
   apiKey: 'API key',
+  sshKey: 'SSH key',
+  bank: 'bank account',
   note: 'note',
   secret: 'secret',
   passkey: 'passkey',
 };
+
+const MONO_FIELD_KEYS = new Set(['publicKey', 'fingerprint', 'routing', 'keyId']);
 
 /** iOS can't present the share sheet until the QR sheet's modal has gone. */
 const IOS_SHEET_DISMISS_MS = 350;
@@ -95,7 +99,8 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   const { colors, textStyles } = useTheme();
   const styles = useStyles();
   const isFocused = useIsFocused();
-  const { joinWifiNetwork, shareWifiQrImage, revealSecretBundle, revealTotp, copySecret, copyUsername, copyField, copySecretField, copyTotpCode, loadPasswordHistory, copyHistoryValue, loadDraftForEditing, deleteSecret, togglePinned } = useVaultActions();
+  const confirm = useConfirm();
+  const { joinWifiNetwork, shareWifiQrImage, revealSecretBundle, revealTotp, copySecret, copyUsername, copyField, copySecretField, copyTotpCode, loadPasswordHistory, copyHistoryValue, loadDraftForEditing, deleteSecret, togglePinned, markEntryReviewed, showStatusMessage } = useVaultActions();
   const lockVersion = useVaultState((s) => s.lockVersion);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const [bundle, setBundle] = useState<SecretBundle | null>(null);
@@ -151,6 +156,12 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   useEffect(() => {
     if (!isFocused) clearRevealed();
   }, [isFocused]);
+
+  // Opening an autofill-saved login counts as reviewing it: drop its "New" marker.
+  const needsReview = entry?.needsReview === true;
+  useEffect(() => {
+    if (needsReview && isFocused) void markEntryReviewed(secretID);
+  }, [needsReview, isFocused, markEntryReviewed, secretID]);
 
   const leave = () => {
     if (hasLeftRef.current) return;
@@ -361,15 +372,15 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   };
 
   const confirmDelete = () => {
-    Alert.alert(
+    confirm({
       // Short title: Android shows alert titles on one line.
-      `Delete this ${KIND_NOUN[kind]}?`,
-      `“${entry.label}” will be removed from this device. You can undo for a few seconds afterwards.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Delete', style: 'destructive', onPress: () => void handleDeleteConfirm() },
-      ],
-    );
+      title: 'Delete this entry?',
+      // Generic on purpose: a native dialog can outlive a lock, so it never names the entry.
+      message: 'It will be moved to Recently deleted for 30 days.',
+      confirmText: 'Delete',
+      destructive: true,
+      onConfirm: () => void handleDeleteConfirm(),
+    });
   };
 
   const handlePinnedToggle = async () => {
@@ -389,20 +400,32 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   // case the lock timeout exists for. With "Immediately" the vault locks on
   // return, same as switching apps any other way.
   const openSite = (site: string) => {
-    void Linking.openURL(`https://${site}`).catch(() => undefined);
+    Linking.openURL(`https://${site}`).catch(() =>
+      showStatusMessage({ tone: 'error', text: 'Couldn’t open that website.' }),
+    );
   };
 
   const websites = entry.websites ?? [];
   const primaryRevealed = !!bundle && !!shown[PRIMARY_KEY];
   const secretKeys = entry.secretFieldKeys ?? [];
+  const extraBundleKeys = (bundle?.secretFields ?? [])
+    .filter((f) => f.value && !secretKeys.includes(f.key))
+    .map((f) => f.key);
+  const allSecretKeys = [...secretKeys, ...extraBundleKeys];
   const secretLabel = (key: string) =>
     template.secretFields.find((f) => f.key === key)?.label ??
     bundle?.secretFields.find((f) => f.key === key)?.label ??
-    key;
+    'Hidden field';
   const optionLabel = (key: string, value: string) =>
     template.fields.find((f) => f.key === key)?.options?.find((o) => o.value === value)?.label ??
     value;
+  const templateFieldKeys = new Set(template.fields.map((f) => f.key));
+  const templateSecretKeys = new Set(template.secretFields.map((f) => f.key));
   const visibleFields = (entry.fields ?? []).filter((f) => f.value);
+  const templateVisibleFields = visibleFields.filter((f) => templateFieldKeys.has(f.key));
+  const customVisibleFields = visibleFields.filter((f) => !templateFieldKeys.has(f.key));
+  const templateSecretKeyList = allSecretKeys.filter((k) => templateSecretKeys.has(k));
+  const customSecretKeyList = allSecretKeys.filter((k) => !templateSecretKeys.has(k));
   const isWifi = kind === 'wifi';
   const isCard = kind === 'card';
   const isPasskey = kind === 'passkey';
@@ -446,6 +469,7 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
       value={isCard && bundle ? formatCardNumber(bundle.secret) : bundle?.secret}
       masked={!primaryRevealed}
       revealed={primaryRevealed}
+      mono={kind === 'sshKey'}
       multiline={template.primaryMultiline}
       onToggleReveal={() => void toggleField(PRIMARY_KEY)}
       onCopy={handleCopyPrimary}
@@ -454,7 +478,7 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
     />
   );
 
-  const fieldRows = visibleFields.map((f) => {
+  const fieldRows = templateVisibleFields.map((f) => {
     // Option fields (e.g. Wi-Fi security) are labels, not values worth copying.
     const copyable = !template.fields.find((t) => t.key === f.key)?.options;
     return (
@@ -462,10 +486,30 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
         key={`field-${f.key}`}
         label={f.label}
         value={optionLabel(f.key, f.value)}
+        mono={MONO_FIELD_KEYS.has(f.key)}
         onCopy={copyable ? () => copied(copyField(entry.id, f.key)) : undefined}
       />
     );
   });
+
+  const renderSecretFieldRow = (key: string, keyPrefix: string) => {
+    const value = bundle?.secretFields.find((f) => f.key === key)?.value;
+    const fieldRevealed = !!bundle && !!shown[key];
+    const label = secretLabel(key);
+    return (
+      <FieldRow
+        key={`${keyPrefix}-${key}`}
+        label={label}
+        value={value}
+        masked={!fieldRevealed}
+        revealed={fieldRevealed}
+        onToggleReveal={() => void toggleField(key)}
+        onCopy={() => handleCopyField(key)}
+        copyLabel={`Copy ${label.toLowerCase()}`}
+        disabled={isBusy}
+      />
+    );
+  };
 
   return (
     <View style={styles.screen}>
@@ -538,23 +582,7 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
           {/* A code-only login has no password; its 2FA code row follows. */}
           {isCard || entry.codeOnly ? null : primaryRow}
 
-          {secretKeys.map((key) => {
-            const value = bundle?.secretFields.find((f) => f.key === key)?.value;
-            const fieldRevealed = !!bundle && !!shown[key];
-            return (
-              <FieldRow
-                key={`secret-${key}`}
-                label={secretLabel(key)}
-                value={value}
-                masked={!fieldRevealed}
-                revealed={fieldRevealed}
-                onToggleReveal={() => void toggleField(key)}
-                onCopy={() => handleCopyField(key)}
-                copyLabel={`Copy ${secretLabel(key).toLowerCase()}`}
-                disabled={isBusy}
-              />
-            );
-          })}
+          {templateSecretKeyList.map((key) => renderSecretFieldRow(key, 'secret'))}
 
           {entry.hasTotp ? (
             totpParams ? (
@@ -583,6 +611,20 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
           ) : null}
         </Section>
         )}
+
+        {!isPasskey && (customVisibleFields.length > 0 || customSecretKeyList.length > 0) ? (
+          <Section title="Custom fields" separatorInset={layout.gutter}>
+            {customVisibleFields.map((f) => (
+              <FieldRow
+                key={`custom-${f.key}`}
+                label={f.label || 'Custom field'}
+                value={f.value}
+                onCopy={() => copied(copyField(entry.id, f.key))}
+              />
+            ))}
+            {customSecretKeyList.map((key) => renderSecretFieldRow(key, 'custom-secret'))}
+          </Section>
+        ) : null}
 
         {isWifi ? (
           <Section>

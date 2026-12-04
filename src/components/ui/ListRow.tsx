@@ -43,6 +43,9 @@ type Props = {
   disabled?: boolean;
   loading?: boolean;
   accessibilityLabel?: string;
+  /** Overrides the default "button" role (e.g. "radio" with `selected`). */
+  accessibilityRole?: 'radio' | 'button';
+  selected?: boolean;
   accessibilityHint?: string;
   /** Allow the subtitle to wrap (default 2 lines). */
   subtitleLines?: number;
@@ -72,6 +75,8 @@ const ListRow: React.FC<Props> = ({
   disabled,
   loading,
   accessibilityLabel,
+  accessibilityRole,
+  selected,
   accessibilityHint,
   subtitleLines = 2,
   style,
@@ -158,10 +163,11 @@ const ListRow: React.FC<Props> = ({
       onPress={handlePress}
       onLongPress={onLongPress}
       disabled={disabled || loading}
-      accessibilityRole={hasSwitch ? 'switch' : 'button'}
+      accessibilityRole={hasSwitch ? 'switch' : (accessibilityRole ?? 'button')}
       accessibilityState={{
         disabled: !!disabled,
         ...(hasSwitch ? { checked: !!switchValue } : null),
+        ...(selected !== undefined ? { selected } : null),
       }}
       accessibilityLabel={accessibilityLabel ?? [title, subtitle, value].filter(Boolean).join(', ')}
       accessibilityHint={accessibilityHint}

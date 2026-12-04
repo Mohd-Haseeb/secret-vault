@@ -126,29 +126,109 @@ export function entryToNativePasskey(
   };
 }
 
+function passkeyBindingKey(
+  rpId: string,
+  userHandle: string,
+  origin?: string,
+  appPackage?: string,
+  appCertSha256?: string,
+): string | null {
+  if (!rpId || !userHandle) return null;
+  if (origin) {
+    return `${rpId.toLowerCase()}|${userHandle}|origin:${origin}`;
+  }
+  if (appPackage) {
+    return `${rpId.toLowerCase()}|${userHandle}|app:${appPackage.toLowerCase()}:${appCertSha256 ?? ''}`;
+  }
+  return null;
+}
+
 /**
  * Which natively created passkeys still need a vault entry: skips ones whose native id or
- * credential id is already stored (or repeated in the batch). Skipped ones are still
- * returned in `allIds` so they can be marked synced.
+ * credential id is already stored (or repeated in the batch), and flags superseded vault
+ * passkey entries with the same (rpId, userHandle, binding) and a different credentialId
+ * for replacement. Skipped ones are still returned in `allIds` so they can be marked synced.
  */
 export function planPasskeySync(
   existing: SecretSummary[],
   incoming: NativePasskey[],
-): { toCreate: NativePasskey[]; allIds: string[] } {
+): { toCreate: NativePasskey[]; toDeleteIds: string[]; allIds: string[] } {
   const nativeIds = new Set<string>();
   const credentialIds = new Set<string>();
+  const existingByBinding = new Map<string, SecretSummary[]>();
   for (const entry of existing) {
     if (entry.kind !== 'passkey') continue;
     nativeIds.add(passkeyNativeId(entry));
     const credentialId = passkeyField(entry, 'credentialId');
     if (credentialId) credentialIds.add(credentialId);
+    const binding = passkeyBindingKey(
+      passkeyField(entry, 'rpId') ?? '',
+      passkeyField(entry, 'userHandle') ?? '',
+      passkeyField(entry, 'origin'),
+      passkeyField(entry, 'appPackage'),
+      passkeyField(entry, 'appCertSha256'),
+    );
+    if (binding) {
+      const list = existingByBinding.get(binding);
+      if (list) list.push(entry);
+      else existingByBinding.set(binding, [entry]);
+    }
   }
+
   const toCreate: NativePasskey[] = [];
   for (const passkey of incoming) {
     if (nativeIds.has(passkey.id) || credentialIds.has(passkey.credentialId)) continue;
     nativeIds.add(passkey.id);
     credentialIds.add(passkey.credentialId);
+
+    const binding = passkeyBindingKey(
+      passkey.rpId,
+      passkey.userHandle,
+      passkey.origin,
+      passkey.appPackage,
+      passkey.appCertSha256,
+    );
+    if (binding) {
+      const earlierIdx = toCreate.findIndex(
+        (candidate) =>
+          passkeyBindingKey(
+            candidate.rpId,
+            candidate.userHandle,
+            candidate.origin,
+            candidate.appPackage,
+            candidate.appCertSha256,
+          ) === binding && candidate.createdAt !== passkey.createdAt,
+      );
+      if (earlierIdx >= 0) {
+        if (passkey.createdAt > toCreate[earlierIdx].createdAt) {
+          toCreate[earlierIdx] = passkey;
+        }
+        continue;
+      }
+    }
     toCreate.push(passkey);
   }
-  return { toCreate, allIds: incoming.map((p) => p.id) };
+
+  const toDeleteSet = new Set<string>();
+  for (const passkey of toCreate) {
+    const binding = passkeyBindingKey(
+      passkey.rpId,
+      passkey.userHandle,
+      passkey.origin,
+      passkey.appPackage,
+      passkey.appCertSha256,
+    );
+    if (!binding) continue;
+    for (const oldEntry of existingByBinding.get(binding) ?? []) {
+      if (passkeyField(oldEntry, 'credentialId') !== passkey.credentialId) {
+        toDeleteSet.add(oldEntry.id);
+      }
+    }
+  }
+
+  return {
+    toCreate,
+    toDeleteIds: [...toDeleteSet],
+    allIds: incoming.map((p) => p.id),
+  };
 }

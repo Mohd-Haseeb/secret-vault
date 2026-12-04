@@ -84,13 +84,35 @@ object SensitiveClipboard {
     clearIfOurs(app)
   }
 
+  /**
+   * Immediately cancels any scheduled clear and wipes the clipboard if our deadline was active
+   * or we hold a copy hash. Never clobbers unrelated user text when our in-memory hash proves
+   * the clipboard changed since our copy. Must be called on the main thread.
+   */
+  fun clearNow(context: Context): Boolean {
+    val app = context.applicationContext
+    val hadActive =
+      pendingClear != null || copiedHash != null || prefs(app).getLong(KEY_DEADLINE, -1L) >= 0L
+    pendingClear?.let { main.removeCallbacks(it) }
+    pendingClear = null
+    cancelAlarm(app)
+    val expected = copiedHash
+    copiedHash = null
+    if (!hadActive) return true
+    return clearPrimaryClipIfOurs(app, expected)
+  }
+
   private fun clearIfOurs(context: Context) {
     pendingClear?.let { main.removeCallbacks(it) }
     pendingClear = null
     cancelAlarm(context)
     val expected = copiedHash
     copiedHash = null
-    try {
+    clearPrimaryClipIfOurs(context, expected)
+  }
+
+  private fun clearPrimaryClipIfOurs(context: Context, expected: ByteArray?): Boolean {
+    return try {
       val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
       if (expected != null) {
         val current = try {
@@ -99,11 +121,13 @@ object SensitiveClipboard {
           null
         }
         // Readable and changed since our copy: the user copied something else, keep it.
-        if (current != null && !MessageDigest.isEqual(sha(current), expected)) return
+        if (current != null && !MessageDigest.isEqual(sha(current), expected)) return true
       }
       if (Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip()
       else cm.setPrimaryClip(ClipData.newPlainText("", ""))
+      true
     } catch (_: Exception) {
+      false
     }
   }
 

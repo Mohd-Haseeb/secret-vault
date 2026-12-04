@@ -25,6 +25,10 @@ dependencies {
   // Only the provider API is used; nothing here talks to the network.
   implementation "androidx.credentials:credentials:1.5.0"
 
+  // Argon2id for v2 backups (Argon2BytesGenerator only; R8 strips the rest in release).
+  // Pure-JS Argon2id takes minutes on Hermes. Local computation only, no network.
+  implementation "org.bouncycastle:bcprov-jdk18on:1.79"
+
   testImplementation 'junit:junit:4.13.2'
   // The android.jar org.json is a stub that throws in JVM tests.
   testImplementation 'org.json:json:20240303'

@@ -12,6 +12,8 @@ type Props = {
   color?: string;
   size?: number;
   disabled?: boolean;
+  /** Toggle state (e.g. a torch button). */
+  selected?: boolean;
   style?: StyleProp<ViewStyle>;
 };
 
@@ -24,6 +26,7 @@ const IconButton: React.FC<Props> = ({
   color,
   size = 22,
   disabled,
+  selected,
   style,
 }) => {
   const { colors } = useTheme();
@@ -46,7 +49,7 @@ const IconButton: React.FC<Props> = ({
     {...handlers}
     accessibilityRole="button"
     accessibilityLabel={label}
-    accessibilityState={{ disabled: !!disabled }}
+    accessibilityState={selected === undefined ? { disabled: !!disabled } : { disabled: !!disabled, selected }}
     hitSlop={touchHitSlop}
     onPress={onPress}
     disabled={disabled}

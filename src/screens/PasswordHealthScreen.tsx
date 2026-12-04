@@ -11,6 +11,7 @@ import { RootStackParamList } from '../navigation/types';
 import { layout, radii, ThemeColors } from '../theme';
 import { makeStyles, useTheme } from '../theming';
 import { PasswordHealthReport, SecretSummary } from '../types';
+import { findDuplicateGroups } from '../vault/duplicates';
 import { formatRelativeTime } from '../vault/vaultHelpers';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 
@@ -30,7 +31,9 @@ function bandTitle(score: number) {
   return score >= 80 ? 'Looking good' : score >= 50 ? 'Needs attention' : 'At risk';
 }
 
-type SectionKey = 'reused' | 'weak' | 'old';
+type SectionKey = 'reused' | 'weak' | 'old' | 'common';
+
+const COUNT_MAX_FONT_SCALE = 1.3;
 
 const StatTile: React.FC<{
   label: string;
@@ -39,7 +42,9 @@ const StatTile: React.FC<{
   glyph: IconName;
   /** Scrolls to the tile's section; only offered when it has entries. */
   onPress?: () => void;
-}> = ({ label, count, tint, glyph, onPress }) => {
+  /** 2x2 grid instead of one row of four. */
+  wide?: boolean;
+}> = ({ label, count, tint, glyph, onPress, wide }) => {
   const { colors } = useTheme();
   const styles = useStyles();
   const known = count !== null;
@@ -51,16 +56,25 @@ const StatTile: React.FC<{
   const content = (
     <>
       <View style={styles.tileTop}>
-        {known ? <Text style={[styles.tileCount, { color }]}>{count}</Text> : null}
+        {known ? <Text style={[styles.tileCount, { color }]} maxFontSizeMultiplier={COUNT_MAX_FONT_SCALE}>
+            {count}
+          </Text> : null}
         <Ionicons name={icon} size={known ? 18 : 24} color={color} />
       </View>
-      <Text style={styles.tileLabel}>{label}</Text>
+      <Text
+        style={styles.tileLabel}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        maxFontSizeMultiplier={COUNT_MAX_FONT_SCALE}
+      >
+        {label}
+      </Text>
     </>
   );
   const a11yLabel = known ? `${label}: ${count}` : `${label}: not checked yet`;
   if (!onPress || !known || count === 0) {
     return (
-      <View style={styles.tile} accessible accessibilityLabel={a11yLabel}>
+      <View style={[styles.tile, wide && styles.tileWide]} accessible accessibilityLabel={a11yLabel}>
         {content}
       </View>
     );
@@ -76,7 +90,7 @@ const StatTile: React.FC<{
       accessibilityLabel={a11yLabel}
       accessibilityHint={`Shows the ${label.toLowerCase()} passwords`}
       android_ripple={{ color: colors.ripple }}
-      style={[styles.tile, pressed && styles.tilePressed, { transform: [{ scale }] }]}
+      style={[styles.tile, wide && styles.tileWide, pressed && styles.tilePressed, { transform: [{ scale }] }]}
     >
       {content}
     </AnimatedPressable>
@@ -92,22 +106,45 @@ const RING_SIZE = 72;
 const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
   const { colors, textStyles } = useTheme();
   const styles = useStyles();
+  const { fontScale, width } = useWindowDimensions();
+  const narrow = width < 360 || fontScale > 1.15;
   const { analyzePasswordHealth } = useVaultActions();
   const entries = useVaultState((s) => s.entries);
   const lockVersion = useVaultState((s) => s.lockVersion);
-  const [report, setReport] = useState<PasswordHealthReport | null>(null);
+  const [rawReport, setReport] = useState<PasswordHealthReport | null>(null);
   const [running, setRunning] = useState(false);
+  // Signature of what the report was computed from; activity stamps (viewed/copied) don't count.
+  const entriesKey = useMemo(
+    // Only what the analysis reads: the password-change stamp (not updatedAt, which a pin or note edit moves).
+    () =>
+      entries
+        .map((e) => {
+          const cardExpiry =
+            e.kind === 'card' ? (e.fields?.find((f) => f.key === 'expiry')?.value ?? '') : '';
+          return `${e.id}:${e.kind ?? ''}:${e.passwordChangedAt ?? ''}:${e.createdAt}:${e.hasTotp ? 1 : 0}:${e.websites?.length ?? 0}:${cardExpiry}`;
+        })
+        .join('|'),
+    [entries],
+  );
+  const [reportKey, setReportKey] = useState<string | null>(null);
+  const stale = rawReport !== null && reportKey !== entriesKey;
+  // A report for entries that have since changed is not shown; the intro asks for a new check.
+  const report = stale ? null : rawReport;
 
   // Results hold no secrets, but are dropped on lock like everything else.
   useEffect(() => {
     setReport(null);
+    setReportKey(null);
   }, [lockVersion]);
 
   const lockVersionRef = useRef(lockVersion);
   lockVersionRef.current = lockVersion;
+  const entriesKeyRef = useRef(entriesKey);
+  entriesKeyRef.current = entriesKey;
   const run = async () => {
     if (running) return;
     const startedAt = lockVersionRef.current;
+    const startedKey = entriesKeyRef.current;
     setRunning(true);
     try {
       // Always asks for device auth: passwords have to be read to compare them.
@@ -116,6 +153,7 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
       if (next && lockVersionRef.current === startedAt) {
         animateNextLayout('expand');
         setReport(next);
+        setReportKey(startedKey);
       }
     } finally {
       setRunning(false);
@@ -123,6 +161,8 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
   };
 
   const byId = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
+  // Metadata only (username + sites), so it needs no device auth and shows before a check.
+  const duplicateGroups = useMemo(() => findDuplicateGroups(entries).length, [entries]);
 
   // Summary tiles jump to their section. Offsets are relative to the body
   // wrapper, whose own offset in the scroll content is kept separately.
@@ -135,7 +175,6 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
     scrollRef.current?.scrollTo({ y: Math.max(0, bodyY.current + y - layout.gutter), animated: true });
   };
 
-  const { fontScale } = useWindowDimensions();
   const ringSize = Math.round(RING_SIZE * Math.min(Math.max(fontScale, 1), SCORE_MAX_FONT_SCALE));
   const open = (secretID: string) => navigation.navigate('SecretDetail', { secretID });
 
@@ -193,10 +232,10 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
       ) : (
         <View style={styles.intro}>
           <Text style={textStyles.headline} accessibilityRole="header">
-            Check your passwords
+            {stale ? 'Out of date. Check again.' : 'Check your passwords'}
           </Text>
           <Text style={textStyles.subhead}>
-            Finds weak, reused and old passwords. Everything is checked on this device. You’ll be asked
+            {stale ? 'Your entries changed since the last check. ' : ''}Finds weak, common, reused and old passwords. Everything is checked on this device. You’ll be asked
             to unlock because passwords have to be read to compare them.
           </Text>
         </View>
@@ -207,13 +246,23 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
           glyph="lock-open-outline"
           count={report ? report.weak.length : null}
           tint={colors.error}
+          wide={narrow}
           onPress={() => jumpTo('weak')}
+        />
+        <StatTile
+          label="Common"
+          glyph="warning-outline"
+          count={report ? (report.common ?? []).length : null}
+          tint={colors.error}
+          wide={narrow}
+          onPress={() => jumpTo('common')}
         />
         <StatTile
           label="Reused"
           glyph="copy-outline"
           count={reusedCount}
           tint={colors.error}
+          wide={narrow}
           onPress={() => jumpTo('reused')}
         />
         <StatTile
@@ -221,6 +270,7 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
           glyph="time-outline"
           count={report ? report.old.length : null}
           tint={colors.warning}
+          wide={narrow}
           onPress={() => jumpTo('old')}
         />
       </View>
@@ -238,8 +288,16 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
 
   let body: React.ReactNode = null;
   if (report) {
-    const allGood = report.reused.length === 0 && report.weak.length === 0 && report.old.length === 0;
-    if (report.checkedCount === 0) {
+    const expiringCards = report.expiringCards ?? [];
+    const oldApiKeys = report.oldApiKeys ?? [];
+    const allGood =
+      (report.common ?? []).length === 0 &&
+      report.reused.length === 0 &&
+      report.weak.length === 0 &&
+      report.old.length === 0 &&
+      expiringCards.length === 0 &&
+      oldApiKeys.length === 0;
+    if (report.checkedCount === 0 && expiringCards.length === 0 && oldApiKeys.length === 0) {
       body = (
         <EmptyState
           icon="key-outline"
@@ -260,9 +318,20 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
           return row(byId.get(id), `r${gi}-${id}`, note);
         }),
       );
+      const commonRows = (report.common ?? []).map((id) => row(byId.get(id), `c${id}`, 'Found in leaked-password lists'));
       const weakRows = report.weak.map((w) => row(byId.get(w.id), `w${w.id}`, WEAK_LABELS[w.score]));
       const oldRows = report.old.map((o) =>
         row(byId.get(o.id), `o${o.id}`, `Changed ${formatRelativeTime(o.changedAt)}`),
+      );
+      const cardRows = expiringCards.map((c) =>
+        row(
+          byId.get(c.id),
+          `card-${c.id}`,
+          c.expired ? `Expired ${c.expiry}` : `Expires ${c.expiry}`,
+        ),
+      );
+      const oldApiKeyRows = oldApiKeys.map((k) =>
+        row(byId.get(k.id), `api-${k.id}`, `Changed ${formatRelativeTime(k.changedAt)}`),
       );
       const noTotpRows = report.withoutTotp.map((id) => row(byId.get(id), `t${id}`));
       const section = (title: string, footer: string, rows: React.ReactNode[], key?: SectionKey) => {
@@ -290,12 +359,20 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
             <EmptyState
               icon="shield-checkmark-outline"
               title="All passwords look healthy"
-              body="No weak, reused or year-old passwords. Check again after you add or change logins."
+              body="No weak, common, reused or year-old passwords. Check again after you add or change logins."
             />
           ) : null}
+          {section(
+            'Common',
+            'These appear in public lists of leaked passwords, so attackers try them first. Replace each with a generated password. This is an offline check against a bundled list, not a live breach lookup.',
+            commonRows,
+            'common',
+          )}
           {section('Reused', 'Each of these shares its password with another entry. Give each its own.', reusedRows, 'reused')}
           {section('Weak', 'Easy to guess or crack. Replace with a generated password.', weakRows, 'weak')}
           {section('Old', 'Unchanged for over a year.', oldRows, 'old')}
+          {section('Payment cards', 'Expired cards and cards expiring within 60 days.', cardRows)}
+          {section('Old API keys', 'API keys unchanged for over a year.', oldApiKeyRows)}
           {section('Without 2FA', 'For information: logins with a website but no 2FA code stored here.', noTotpRows)}
         </>
       );
@@ -305,6 +382,20 @@ const PasswordHealthScreen: React.FC<Props> = ({ navigation }) => {
   return (
     <ScrollView ref={scrollRef} style={styles.screen} contentContainerStyle={styles.content}>
       {hero}
+      {duplicateGroups > 0 ? (
+        <Section>
+          <ListRow
+            icon="copy-outline"
+            title="Duplicate logins"
+            subtitle={
+              duplicateGroups === 1
+                ? '1 login is saved more than once. Review and merge.'
+                : `${duplicateGroups} logins are saved more than once. Review and merge.`
+            }
+            onPress={() => navigation.navigate('Duplicates')}
+          />
+        </Section>
+      ) : null}
       {body ? (
         <View
           onLayout={(e) => {
@@ -338,15 +429,17 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
     justifyContent: 'center',
   },
   scoreCopy: { flex: 1, gap: 4 },
-  tiles: { flexDirection: 'row', gap: 10, marginTop: 16 },
+  tiles: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 16 },
   tile: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: colors.surfaceRaised,
     borderRadius: radii.sm,
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 2,
   },
+  tileWide: { flexGrow: 0, flexShrink: 0, flexBasis: '47%' },
   tilePressed: { backgroundColor: colors.surface },
   tileTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   tileCount: textStyles.title,

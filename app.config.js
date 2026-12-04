@@ -10,7 +10,8 @@
 //                  offer "Join on this phone" on iOS. Needs that capability on the
 //                  App ID (and in the provisioning profile) first.
 //
-// Always: release Android builds drop INTERNET and SYSTEM_ALERT_WINDOW
+// Always: Keystore-bound stores are excluded from Android backup / device transfer
+// (plugins/withBackupExclusions.js); release Android builds drop INTERNET and SYSTEM_ALERT_WINDOW
 // (plugins/withReleaseNoNetwork.js; debug builds keep them for Metro), and all
 // builds block the legacy storage permissions. Backups use the Storage Access
 // Framework, sharing uses a FileProvider and the screenshot listener that wants
@@ -30,7 +31,16 @@ module.exports = ({ config }) => {
         ...new Set([...(config.android?.blockedPermissions ?? []), ...BLOCKED_ANDROID_PERMISSIONS]),
       ],
     },
-    plugins: [...(config.plugins ?? []), './plugins/withReleaseNoNetwork'],
+    plugins: [
+      // expo-secure-store's own backup rules are replaced by withBackupExclusions (see there).
+      ...(config.plugins ?? []).map((p) =>
+        (Array.isArray(p) ? p[0] : p) === 'expo-secure-store'
+          ? ['expo-secure-store', { ...(Array.isArray(p) ? p[1] : {}), configureAndroidBackup: false }]
+          : p,
+      ),
+      './plugins/withReleaseNoNetwork',
+      './plugins/withBackupExclusions',
+    ],
   };
 
   if (process.env.IOS_AUTOFILL === '1') {

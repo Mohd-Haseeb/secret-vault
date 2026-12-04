@@ -19,9 +19,9 @@ This separation is intentional and should be preserved.
 
 Per entry, read only when needed (reveal, copy, edit, autofill mirror, backup):
 
-- `secret.<id>`: primary value (password, card number, Wi-Fi password, API key, note body,
+- `secret.<id>`: primary value (password, card number, Wi-Fi password, API key, SSH key, bank account/IBAN, note body,
   passkey PKCS#8 private key)
-- `fields.<id>`: secret template fields (CVV, PIN, ...)
+- `fields.<id>`: secret template and custom hidden fields (CVV, PIN, SSH passphrase, custom hidden values, ...)
 - `totp.<id>`: otpauth URI
 - `history.<id>`: up to 10 previous primary values
 
@@ -32,7 +32,8 @@ Also `local-secret-vault.autoBackupKey` (derived automatic-backup key, see AGENT
 All fields after `updatedAt` are optional so older records keep loading:
 
 - `id`, `label`, `notes`, `tags`, `collection`, `pinned`, `createdAt`, `updatedAt`
-- `kind`: `login | card | wifi | apiKey | note | secret | passkey` (missing = inferred)
+- `kind`: `login | card | wifi | apiKey | sshKey | bank | note | secret | passkey` (missing = inferred)
+- `deletedAt`: optional ISO timestamp when soft-deleted into Recently Deleted (`TrashScreen`, auto-purged after 30 days; excluded from active `entries`, autofill, passkey sync, search, and health checks)
 - `username`, `websites` (domains or Android package names), `appCerts`
   (package -> signing-cert SHA-256 hashes, "verified apps")
 - `fields`: non-secret template fields (card holder, expiry, SSID; for passkeys rp id,
@@ -98,10 +99,12 @@ Responsibilities:
 - `src/import/`: pure parsers and planning for other apps' exports; `VaultProvider`
   holds the parsed file only in a ref (`previewImport` / `commitImport`)
 - `src/backup/` + `src/vault/autoBackupController.ts` + `src/vault/useAutoBackup.ts`:
-  encrypted backup format, automatic backups (dirty flag, 45 s debounce, on background,
-  newest 5 kept) into a SAF folder (Android) or Documents/Backups (iOS)
-- `src/vault/passkeys.ts`: `passkey` entries mirrored to/from the native Credential Manager
-  provider; native passkeys are synced into the vault before the native store is cleared
+  encrypted backup format (v1 PBKDF2-SHA256 600k and v2 Argon2id + AES-256-GCM), automatic backups
+  (dirty flag, 45 s debounce, on background, newest 5 kept) into a SAF folder (Android) or a
+  security-scoped bookmarked folder / `Documents/Backups` fallback (iOS)
+- `src/vault/passkeys.ts`: `passkey` entries mirrored to/from the native Credential Manager (Android 14+)
+  and AutoFill Credential Provider (iOS 17+) providers, including passkey replacement deduplication;
+  native passkeys are synced into the vault before the native store is cleared
 - `src/vault/appCerts.ts`: signing-certificate hashes per app package ("verified apps")
 - `src/onboarding/` + `src/screens/onboarding/`: first-run flow, gated by `uiPrefs`
 - `modules/vault-autofill/`: Android autofill service, Credential Manager provider
@@ -145,8 +148,10 @@ grace instead of locking under the "immediately" timeout.
 
 ### Other screens
 
-- `Backup` (manual export/restore, automatic backups), `Import` (other apps' exports),
-  `PasswordGenerator`, `PasswordHealth`, `TotpScan` (2FA QR), `Onboarding` (first run)
+- `Backup` (manual export/restore with PBKDF2 v1 or Argon2id v2, automatic backups, orphaned-secret recovery),
+  `Import` (other apps' exports including custom hidden fields and SSH/bank items), `Trash` (30-day Recently Deleted),
+  `PasswordGenerator`, `PasswordHealth` (weak/common/reused/old passwords, expiring cards, old API keys),
+  `Duplicates`, `TotpScan` (2FA QR), `Onboarding` (first run)
 
 ## Security notes
 

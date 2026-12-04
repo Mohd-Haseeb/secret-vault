@@ -3,9 +3,22 @@ import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { MIN_TOUCH, radii } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
-import { PASSWORD_LENGTH_MAX as MAX, PASSWORD_LENGTH_MIN as MIN } from '../../storage/generatorPrefs';
+import { GeneratorMode, PASSWORD_LENGTH_MAX as MAX, PASSWORD_LENGTH_MIN as MIN } from '../../storage/generatorPrefs';
 import { PasswordOptions } from '../../types';
+import {
+  clampWordCount,
+  PASSPHRASE_WORDS_MAX,
+  PASSPHRASE_WORDS_MIN,
+  PassphraseOptions,
+  PassphraseSeparator,
+} from '../../vault/passphrase';
 import { haptics, ListRow, SegmentedControl } from '../ui';
+
+/** Password / Passphrase switch options, shared by the Generator screen and the editor's sheet. */
+export const GENERATOR_MODE_OPTIONS: { value: GeneratorMode; label: string; accessibilityLabel: string }[] = [
+  { value: 'password', label: 'Password', accessibilityLabel: 'Random password' },
+  { value: 'passphrase', label: 'Passphrase', accessibilityLabel: 'Passphrase of words' },
+];
 
 const LENGTHS = [12, 16, 20, 24, 32];
 const LENGTH_OPTIONS = LENGTHS.map((n) => ({ value: n, label: String(n), accessibilityLabel: `${n} characters` }));
@@ -115,6 +128,74 @@ const GeneratorPanel: React.FC<Props> = ({ options, onChange }) => {
 };
 
 export default GeneratorPanel;
+
+const SEPARATOR_OPTIONS: { value: PassphraseSeparator; label: string; accessibilityLabel: string }[] = [
+  { value: 'hyphen', label: '-', accessibilityLabel: 'Hyphen' },
+  { value: 'space', label: 'Space', accessibilityLabel: 'Space' },
+  { value: 'period', label: '.', accessibilityLabel: 'Period' },
+  { value: 'underscore', label: '_', accessibilityLabel: 'Underscore' },
+  { value: 'none', label: 'None', accessibilityLabel: 'No separator' },
+];
+
+/** Passphrase options: word count, separator, capitalise, add a number. */
+export const PassphrasePanel: React.FC<{
+  options: PassphraseOptions;
+  onChange: (next: PassphraseOptions) => void;
+}> = ({ options, onChange }) => {
+  const styles = useStyles();
+  const setWords = (words: number) => onChange({ ...options, words: clampWordCount(words) });
+  return (
+    <View style={styles.wrap}>
+      <View style={styles.lengthHeader}>
+        <Text style={styles.label}>Words</Text>
+        <View style={styles.steppers}>
+          <Stepper
+            icon="remove"
+            label="Fewer words"
+            onPress={() => setWords(options.words - 1)}
+            disabled={options.words <= PASSPHRASE_WORDS_MIN}
+          />
+          <Text
+            style={styles.lengthValue}
+            accessibilityLabel={`${options.words} words`}
+            accessibilityLiveRegion="polite"
+          >
+            {options.words}
+          </Text>
+          <Stepper
+            icon="add"
+            label="More words"
+            onPress={() => setWords(options.words + 1)}
+            disabled={options.words >= PASSPHRASE_WORDS_MAX}
+          />
+        </View>
+      </View>
+      <Text style={styles.label}>Separator</Text>
+      <SegmentedControl
+        accessibilityLabel="Word separator"
+        options={SEPARATOR_OPTIONS}
+        value={options.separator}
+        onChange={(separator) => onChange({ ...options, separator })}
+      />
+      <View style={styles.toggles}>
+        <ListRow
+          title="Capitalise words"
+          value="Word"
+          switchValue={options.capitalize}
+          onSwitchChange={(v) => onChange({ ...options, capitalize: v })}
+          style={styles.toggleRow}
+        />
+        <ListRow
+          title="Add a number"
+          value="0–9"
+          switchValue={options.addNumber}
+          onSwitchChange={(v) => onChange({ ...options, addNumber: v })}
+          style={styles.toggleRow}
+        />
+      </View>
+    </View>
+  );
+};
 
 const useStyles = makeStyles(({ colors, textStyles }) => ({
   wrap: { gap: 12 },

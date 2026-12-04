@@ -38,7 +38,7 @@ const KindFilter: React.FC<Props> = ({ kinds, total, active, onChange, filterCou
           count={total}
           selected={!active}
           onPress={() => onChange(null)}
-          accessibilityLabel={`Show All, ${total} items`}
+          accessibilityLabel={`Show All, ${total} entries`}
         />
       ) : null}
       {showKinds
@@ -52,7 +52,7 @@ const KindFilter: React.FC<Props> = ({ kinds, total, active, onChange, filterCou
                 count={count}
                 selected={active === kind}
                 onPress={() => onChange(active === kind ? null : kind)}
-                accessibilityLabel={`Show ${t.title}, ${count} ${count === 1 ? 'item' : 'items'}`}
+                accessibilityLabel={`Show ${t.title}, ${count} ${count === 1 ? 'entry' : 'entries'}`}
               />
             );
           })

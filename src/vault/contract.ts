@@ -1,4 +1,6 @@
+import type { BackupVerifyResult } from '../backup/verify';
 import type { ImportPreview, ImportSource, ImportSummary } from '../import/types';
+import type { IndexRecoveryOption } from '../storage/vaultStorage';
 import {
   AutoBackupStatus,
   AutofillStatus,
@@ -20,6 +22,8 @@ import {
  */
 export type VaultState = {
   entries: SecretSummary[];
+  /** Soft-deleted entries kept in Recently Deleted (auto-purged after 30 days). */
+  trashedEntries: SecretSummary[];
   isLoading: boolean;
   /**
    * Set when the metadata index couldn't be read (e.g. a transient Keystore
@@ -48,6 +52,8 @@ export type VaultState = {
    * Metadata only: passwords are read from the native store on demand.
    */
   pendingSaves: PendingSave[];
+  /** Bumped by requestPendingSaveReview(); PendingSaveSheet un-snoozes when it changes. */
+  pendingReviewRequest: number;
   /** Automatic encrypted backups: folder, last result, pending changes. */
   autoBackup: AutoBackupStatus;
 };
@@ -63,6 +69,12 @@ export type VaultState = {
  */
 export type VaultActions = {
   clearStatusMessage: () => void;
+  /** Shows a toast (e.g. a failed "Open website"). */
+  showStatusMessage: (message: StatusMessage) => void;
+  /** Copies text with the same hidden-preview and auto-clear as secrets (e.g. a generated password). */
+  copyText: (value: string, noun: string) => Promise<boolean>;
+  /** Clears the "New" marker on an autofill-saved login (metadata only, no auth). */
+  markEntryReviewed: (id: string) => Promise<void>;
   /**
    * Applies and persists. If saving fails the change is rolled back, an error
    * status is shown and it resolves false.
@@ -77,6 +89,11 @@ export type VaultActions = {
   /** Re-reads the metadata index after a failed load (`loadError`). */
   retryLoad: () => Promise<void>;
   /**
+   * Recovers from a corrupt index (device auth first). The damaged index is kept
+   * aside, never deleted; resolves true once the index was replaced and re-read.
+   */
+  recoverVaultIndex: (option: IndexRecoveryOption) => Promise<boolean>;
+  /**
    * Creates or updates an entry. When the primary secret changes on an existing
    * entry, the old value is pushed to password history. `pendingSaveId` discards
    * that pending save after a successful save.
@@ -87,6 +104,23 @@ export type VaultActions = {
   ) => Promise<boolean>;
   deleteSecret: (id: string) => Promise<boolean>;
   undoDelete: () => Promise<void>;
+  /** Restores a soft-deleted entry from Recently Deleted back into the active vault. */
+  restoreDeletedSecret: (id: string) => Promise<boolean>;
+  /** Auth-gated. Permanently removes an entry and its SecureStore secrets from Recently Deleted. */
+  permanentlyDeleteSecret: (id: string) => Promise<boolean>;
+  /** Always auth. Permanently removes all entries in Recently Deleted. */
+  emptyTrash: () => Promise<boolean>;
+  /** Updates folder and/or adds tags across multiple entries in one index write. */
+  batchUpdateEntries: (
+    ids: readonly string[],
+    patch: { collection?: string; addTags?: string[] },
+  ) => Promise<boolean>;
+  /** Auth-gated. Moves multiple entries to Recently Deleted in one batch; resolves count moved. */
+  batchDeleteEntries: (ids: readonly string[]) => Promise<number>;
+  /** Counts orphaned secrets found in aside/previous index snapshots whose values still exist. */
+  scanOrphanedSecrets: () => Promise<number>;
+  /** Always auth. Re-attaches orphaned secrets found in aside/previous index snapshots into the vault. */
+  recoverOrphanedSecrets: () => Promise<number>;
   /** Auth-gated. Primary secret only. Records lastViewedAt. Resolves null on cancel/failure. */
   revealSecret: (id: string) => Promise<string | null>;
   /** Auth-gated. Primary secret + secret template fields + TOTP. Records lastViewedAt. */
@@ -132,12 +166,22 @@ export type VaultActions = {
   analyzePasswordHealth: () => Promise<PasswordHealthReport | null>;
 
   /**
+   * Always auth. Merges duplicate logins (see `findDuplicateGroups`) into `keepId`: other passwords go
+   * to its history; sites, tags, apps and notes are combined; the others are deleted (no undo).
+   * Every value is read strictly first; false (status message) when any read fails, nothing changes.
+   */
+  mergeEntries: (keepId: string, otherIds: readonly string[]) => Promise<boolean>;
+
+  /**
    * Always auth. Writes an encrypted backup (PBKDF2-SHA256 + AES-256-GCM) of
    * every entry, including history and 2FA secrets, to a cache file and
    * resolves its file:// URI for the share sheet. Null on cancel/failure, and
    * for an empty (or unreadable) vault: no 0-entry backup file is ever made.
    */
-  exportBackup: (password: string) => Promise<string | null>;
+  exportBackup: (
+    password: string,
+    options?: { kdf?: 'pbkdf2' | 'argon2id' },
+  ) => Promise<string | null>;
   /** Decrypts and merges a backup file. Null on wrong password/corrupt file (status message explains). */
   importBackup: (fileUri: string, password: string) => Promise<BackupImportResult | null>;
   /** Deletes the exported cache file after sharing. */
@@ -166,6 +210,18 @@ export type VaultActions = {
   setAutoBackupEnabled: (enabled: boolean) => Promise<void>;
   /** Backs up now (no auth prompt) and shows a toast. True on success. False while locked. */
   runAutoBackupNow: () => Promise<boolean>;
+  /**
+   * Does this password match the one automatic backups use? Re-derives with the
+   * stored salt and compares in constant time; no device auth (it reveals
+   * nothing). Null when there is no stored key or it couldn't be read, or a
+   * check is already running. A match records "checked now" for the reminder.
+   */
+  checkAutoBackupPassword: (password: string) => Promise<boolean | null>;
+  /**
+   * Decrypts a backup file in memory and reports its entry count and date.
+   * Imports nothing; the caller still deletes the picker's cache copy.
+   */
+  verifyBackupFile: (fileUri: string, password: string) => Promise<BackupVerifyResult>;
 
   /**
    * Reads a plaintext export from another password manager (Google/Chrome, Apple,
@@ -215,7 +271,15 @@ export type VaultActions = {
    * username or websites) into the native autofill store. Turning off wipes
    * that store. Resolves to the resulting enabled state.
    */
-  setAutofillEnabled: (enabled: boolean) => Promise<boolean>;
+  setAutofillEnabled: (
+    enabled: boolean,
+    /** `discardPending`: the user chose "Turn off anyway"; deletes the waiting saved logins. */
+    options?: { discardPending?: boolean },
+  ) => Promise<boolean>;
+  /** Number of captured logins still waiting (settled or not) in the last read. */
+  getPendingSaveCount: () => number;
+  /** Makes the pending-save sheet appear again even if the user snoozed or closed it. */
+  requestPendingSaveReview: () => void;
   /** Re-reads whether Secret Vault is the selected system autofill service. */
   refreshAutofillStatus: () => Promise<void>;
   /** Opens the OS screen for choosing Secret Vault as the autofill service. */

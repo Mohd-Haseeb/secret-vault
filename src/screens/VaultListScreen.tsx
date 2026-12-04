@@ -22,14 +22,16 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import FadeIn from '../components/app/FadeIn';
+import IndexRecoveryCard from '../components/app/IndexRecoveryCard';
 import KindFilter from '../components/app/KindFilter';
 import NewEntryMenu from '../components/app/NewEntryMenu';
 import IconButton from '../components/IconButton';
-import { Button, Callout, EmptyState, Fab, haptics, ListRow, Section, Sheet } from '../components/ui';
+import { Button, EmptyState, Fab, haptics, ListRow, Section, Sheet, useConfirm } from '../components/ui';
 import { animateNextLayout } from '../components/ui/motion';
-import EntryRow from '../components/vault/EntryRow';
+import BatchOrganizeSheet from '../components/vault/BatchOrganizeSheet';
+import BatchSelectionBar from '../components/vault/BatchSelectionBar';
 import CodesList from '../components/vault/CodesList';
-import { buildHaystack, collator, comparators, ListSortMode, selectCodeEntries } from '../components/vault/listLogic';
+import EntryRow from '../components/vault/EntryRow';
 import {
   ActiveFilter,
   ActiveFilterChips,
@@ -39,8 +41,18 @@ import {
   SelectRow,
   sortLabel,
 } from '../components/vault/FilterControls';
+import {
+  collator,
+  comparators,
+  filterEntries,
+  ListFilterCache,
+  ListSortMode,
+  parseSearchQuery,
+  selectCodeEntries,
+} from '../components/vault/listLogic';
 import QuickActionsSheet from '../components/vault/QuickActionsSheet';
 import SearchField from '../components/vault/SearchField';
+import VaultBanners, { BACKUP_NUDGE_SNOOZE_MS, useVaultBannerState } from '../components/vault/VaultBanners';
 import VaultModeSwitch, { VaultMode } from '../components/vault/VaultModeSwitch';
 import { chunk, SIDEBAR_WIDTH, useResponsiveLayout } from '../layout/responsive';
 import { RootStackParamList } from '../navigation/types';
@@ -49,38 +61,16 @@ import { layout as metrics } from '../theme';
 import { makeStyles, useTheme } from '../theming';
 import { EntryKind, SecretDraft, SecretSummary } from '../types';
 import { ENTRY_KIND_FILTER_ORDER, ENTRY_TEMPLATES, resolveEntryKind } from '../vault/templates';
-import { VaultState } from '../vault/contract';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'VaultList'>;
 type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
-type IndexedEntry = { entry: SecretSummary; haystack: string };
-
-/** The backup error to show, only when backups are on and set up (a string, so selecting it is cheap). */
-function selectBackupError({ autoBackup: b }: VaultState): string | null {
-  return b.ready && b.enabled && b.configured && b.lastError ? b.lastError : null;
-}
-
-/** null until the auto-backup status has loaded. */
-function selectBackupOn({ autoBackup: b }: VaultState): boolean | null {
-  return b.ready ? b.enabled && b.configured : null;
-}
-
-function selectAutofillNeedsSetup({ autofill, settings }: VaultState): boolean {
-  return (
-    Platform.OS === 'android' &&
-    autofill.supported &&
-    (!settings.autofillEnabled ||
-      !autofill.serviceSelected ||
-      autofill.browsers.some((b) => b.mode === 'off'))
-  );
-}
 type ListSection = { key: string; title: string; count: number; data: SecretSummary[][] };
 
 /** FAB height plus its margins; the list pads its end by this so the last row is reachable. */
 const FAB_CLEARANCE = 112;
-/** How far the FAB lifts while the Undo banner is showing. */
+/** How far the FAB / batch bar lifts while the Undo banner is showing. */
 const UNDO_LIFT = 76;
 /** Above this many rows LayoutAnimation over the list costs more than it adds (Android). */
 const MAX_ANIMATED_ROWS = 60;
@@ -88,41 +78,58 @@ const MAX_ANIMATED_ROWS = 60;
 type GridRowProps = {
   row: SecretSummary[];
   columns: number;
+  selectionMode: boolean;
+  selectedIds: ReadonlySet<string>;
   onOpen: (id: string) => void;
   onCopy: (id: string) => void;
   onLongPress: (id: string) => void;
+  onToggleSelect: (id: string) => void;
 };
 
-const GridRow = React.memo(function GridRow({ row, columns, onOpen, onCopy, onLongPress }: GridRowProps) {
-  const styles = useStyles();
-  return (
-    <View style={styles.gridRow}>
-      {row.map((entry) => (
-        <View key={entry.id} style={styles.gridCell}>
-          <EntryRow
-            entry={entry}
-            variant="card"
-            onOpen={onOpen}
-            onCopy={onCopy}
-            onLongPress={onLongPress}
-          />
-        </View>
-      ))}
-      {Array.from({ length: columns - row.length }, (_, index) => (
-        <View key={`spacer-${index}`} style={styles.gridCell} />
-      ))}
-    </View>
-  );
-},
-// chunk() builds new row arrays on every list update; a row whose entries are
-// the same objects hasn't changed.
-(prev, next) =>
-  prev.columns === next.columns &&
-  prev.onOpen === next.onOpen &&
-  prev.onCopy === next.onCopy &&
-  prev.onLongPress === next.onLongPress &&
-  prev.row.length === next.row.length &&
-  prev.row.every((entry, index) => entry === next.row[index]),
+const GridRow = React.memo(
+  function GridRow({
+    row,
+    columns,
+    selectionMode,
+    selectedIds,
+    onOpen,
+    onCopy,
+    onLongPress,
+    onToggleSelect,
+  }: GridRowProps) {
+    const styles = useStyles();
+    return (
+      <View style={styles.gridRow}>
+        {row.map((entry) => (
+          <View key={entry.id} style={styles.gridCell}>
+            <EntryRow
+              entry={entry}
+              variant="card"
+              selectionMode={selectionMode}
+              selected={selectionMode ? selectedIds.has(entry.id) : false}
+              onOpen={onOpen}
+              onCopy={onCopy}
+              onLongPress={onLongPress}
+              onToggleSelect={onToggleSelect}
+            />
+          </View>
+        ))}
+        {Array.from({ length: columns - row.length }, (_, index) => (
+          <View key={`spacer-${index}`} style={styles.gridCell} />
+        ))}
+      </View>
+    );
+  },
+  (prev, next) =>
+    prev.columns === next.columns &&
+    prev.selectionMode === next.selectionMode &&
+    (!next.selectionMode || prev.selectedIds === next.selectedIds) &&
+    prev.onOpen === next.onOpen &&
+    prev.onCopy === next.onCopy &&
+    prev.onLongPress === next.onLongPress &&
+    prev.onToggleSelect === next.onToggleSelect &&
+    prev.row.length === next.row.length &&
+    prev.row.every((entry, index) => entry === next.row[index]),
 );
 
 const SectionHeader = React.memo(function SectionHeader({ title, count }: { title: string; count: number }) {
@@ -141,22 +148,31 @@ const SectionHeader = React.memo(function SectionHeader({ title, count }: { titl
   );
 });
 
-/** "Turn on automatic backups" stays hidden this long after it is dismissed. */
-const BACKUP_NUDGE_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
+const aggregateKeys = new WeakMap<SecretSummary, string>();
+
+/** What the kind / tag / folder aggregates read from an entry (entries are immutable, so cached). */
+function aggregateKeyOf(entry: SecretSummary): string {
+  let key = aggregateKeys.get(entry);
+  if (key === undefined) {
+    key = `${resolveEntryKind(entry)}\u0001${entry.collection ?? ''}\u0001${entry.tags.join('\u0002')}`;
+    aggregateKeys.set(entry, key);
+  }
+  return key;
+}
 
 const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
   const { colors } = useTheme();
   const styles = useStyles();
-  const { copySecret, copyTotpCode, lockNow, retryLoad } = useVaultActions();
+  const confirm = useConfirm();
+  const { copySecret, copyTotpCode, lockNow, retryLoad, batchDeleteEntries } = useVaultActions();
   const entries = useVaultState((s) => s.entries);
   const isLoading = useVaultState((s) => s.isLoading);
   const loadError = useVaultState((s) => s.loadError);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
+  const lockVersion = useVaultState((s) => s.lockVersion);
   const canLock = useVaultState((s) => s.supportsRuntimeDeviceAuth);
   const hasPendingUndo = useVaultState((s) => s.hasPendingUndo);
-  const autofillNeedsSetup = useVaultState(selectAutofillNeedsSetup);
-  const backupError = useVaultState(selectBackupError);
-  const backupOn = useVaultState(selectBackupOn);
+
   const [searchQuery, setSearchQuery] = useState('');
   const deferredQuery = useDeferredValue(searchQuery);
   const [activeTag, setActiveTag] = useState<string | null>(null);
@@ -166,13 +182,32 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [quickActionsId, setQuickActionsId] = useState<string | null>(null);
+
+  // Multi-select batch mode state.
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchOrganizeOpen, setBatchOrganizeOpen] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
   /** Passwords (the vault list) or the 2FA codes view; remembered between launches. */
   const [mode, setModeState] = useState<VaultMode>('passwords');
   const codesMode = mode === 'codes';
-  const setMode = useCallback((next: VaultMode) => {
-    setModeState(next);
-    void setUiFlag('vaultShowsCodes', next === 'codes');
+
+  const exitSelection = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setBatchOrganizeOpen(false);
   }, []);
+
+  const setMode = useCallback(
+    (next: VaultMode) => {
+      if (next === 'codes') exitSelection();
+      setModeState(next);
+      void setUiFlag('vaultShowsCodes', next === 'codes');
+    },
+    [exitSelection],
+  );
+
   useEffect(() => {
     let cancelled = false;
     void getUiFlag('vaultShowsCodes').then((codes) => {
@@ -182,16 +217,39 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
       cancelled = true;
     };
   }, []);
-  /** null until read from storage, so the nudge never flashes. */
+
+  // Exit selection mode when the vault locks.
+  useEffect(() => {
+    exitSelection();
+  }, [lockVersion, exitSelection]);
+
+  // Keep selectedIds pruned to entries still present in the active vault.
+  useEffect(() => {
+    if (!selectionMode) return;
+    if (entries.length === 0) {
+      exitSelection();
+      return;
+    }
+    const valid = new Set(entries.map((e) => e.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!valid.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      return new Set(Array.from(prev).filter((id) => valid.has(id)));
+    });
+  }, [entries, selectionMode, exitSelection]);
+
   const [nudgeDismissed, setNudgeDismissed] = useState<boolean | null>(null);
-  /** Epoch ms the "turn on backups" nudge is hidden until; null until read from storage. */
   const [backupSnoozedUntil, setBackupSnoozedUntil] = useState<number | null>(null);
   const searchRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const responsive = useResponsiveLayout();
   const columns = responsive.entryColumns;
 
-  // Re-read on every focus: this screen stays mounted under Backup, Settings and
-  // Onboarding, which can change these (e.g. turning backups off snoozes the nudge).
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
@@ -216,9 +274,6 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     [navigation],
   );
 
-  // secretvault://search (shortcut / Quick Settings): focus once the list is
-  // actually usable, i.e. loaded and unlocked, which on a cold start is after
-  // the unlock prompt.
   const focusSearch = route.params?.focusSearch;
   const [searchFocusPending, setSearchFocusPending] = useState(false);
   useEffect(() => {
@@ -235,8 +290,6 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     return () => clearTimeout(timer);
   }, [searchFocusPending, isLoading, sessionLocked]);
 
-  // Compact Android windows: a Material 3 search bar replaces the header
-  // (title + separate search field), saving a row and keeping search pinned.
   const useSearchBar = Platform.OS === 'android' && !responsive.isExpanded;
   const insets = useSafeAreaInsets();
 
@@ -268,11 +321,6 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
 
   // ---- derived data -------------------------------------------------------
 
-  const searchIndex = useMemo<IndexedEntry[]>(
-    () => entries.map((entry) => ({ entry, haystack: buildHaystack(entry) })),
-    [entries],
-  );
-
   const entriesById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
   const hasAnyCodes = useMemo(() => entries.some((entry) => entry.hasTotp), [entries]);
   const codeEntries = useMemo(
@@ -280,9 +328,13 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     [codesMode, entries, deferredQuery],
   );
 
+  const aggregateSignature = useMemo(() => entries.map(aggregateKeyOf).join('\n'), [entries]);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
   const kindCounts = useMemo(() => {
     const counts = new Map<EntryKind, number>();
-    for (const entry of entries) {
+    for (const entry of entriesRef.current) {
       const kind = resolveEntryKind(entry);
       counts.set(kind, (counts.get(kind) ?? 0) + 1);
     }
@@ -290,25 +342,23 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
       kind,
       count: counts.get(kind) ?? 0,
     }));
-  }, [entries]);
+  }, [aggregateSignature]);
 
   const allTags = useMemo(
-    () => Array.from(new Set(entries.flatMap((entry) => entry.tags))).sort(collator.compare),
-    [entries],
+    () => Array.from(new Set(entriesRef.current.flatMap((entry) => entry.tags))).sort(collator.compare),
+    [aggregateSignature],
   );
 
   const folders = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const entry of entries) {
+    for (const entry of entriesRef.current) {
       if (entry.collection) counts.set(entry.collection, (counts.get(entry.collection) ?? 0) + 1);
     }
     return Array.from(counts, ([name, count]) => ({ name, count })).sort((a, b) =>
       collator.compare(a.name, b.name),
     );
-  }, [entries]);
+  }, [aggregateSignature]);
 
-  // Filters pointing at something that no longer exists (e.g. the last entry
-  // with that tag was deleted) are ignored rather than hiding everything.
   const kind = activeKind && kindCounts.some((k) => k.kind === activeKind) ? activeKind : null;
   const tag = activeTag && allTags.includes(activeTag) ? activeTag : null;
   const collection =
@@ -319,21 +369,25 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
   const trimmedQuery = deferredQuery.trim();
   const isSearching = searchQuery.trim().length > 0;
 
-  const filteredEntries = useMemo(() => {
-    const query = trimmedQuery.toLowerCase();
-    const result: SecretSummary[] = [];
-    for (const { entry, haystack } of searchIndex) {
-      if (kind && resolveEntryKind(entry) !== kind) continue;
-      if (tag && !entry.tags.includes(tag)) continue;
-      if (collection && entry.collection !== collection) continue;
-      if (query && !haystack.includes(query)) continue;
-      result.push(entry);
-    }
-    return result;
-  }, [collection, kind, tag, trimmedQuery, searchIndex]);
+  const filterCacheRef = useRef<ListFilterCache | null>(null);
+  const { filteredEntries, searchRanks } = useMemo(() => {
+    const result = filterEntries(
+      entries,
+      { kind, tag, collection },
+      parseSearchQuery(trimmedQuery),
+      filterCacheRef.current,
+    );
+    filterCacheRef.current = result;
+    return { filteredEntries: result.matches, searchRanks: result.ranks };
+  }, [collection, kind, tag, trimmedQuery, entries]);
 
   const sections = useMemo<ListSection[]>(() => {
-    const sorted = [...filteredEntries].sort(comparators[sortMode]);
+    const compare = comparators[sortMode];
+    const sorted = [...filteredEntries].sort(
+      searchRanks.size > 0
+        ? (a, b) => (searchRanks.get(a.id) ?? 0) - (searchRanks.get(b.id) ?? 0) || compare(a, b)
+        : compare,
+    );
     const pinned = sorted.filter((entry) => entry.pinned);
     const others = sorted.filter((entry) => !entry.pinned);
     const result: ListSection[] = [];
@@ -344,7 +398,12 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
       result.push({ key: 'all', title: 'All items', count: others.length, data: chunk(others, columns) });
     }
     return result;
-  }, [columns, filteredEntries, sortMode]);
+  }, [columns, filteredEntries, searchRanks, sortMode]);
+
+  const visibleEntryIds = useMemo(() => filteredEntries.map((e) => e.id), [filteredEntries]);
+  const allVisibleSelected =
+    visibleEntryIds.length > 0 && visibleEntryIds.every((id) => selectedIds.has(id));
+  const selectedIdList = useMemo(() => Array.from(selectedIds), [selectedIds]);
 
   // ---- actions --------------------------------------------------------------
 
@@ -352,13 +411,10 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     (secretID: string) => navigation.navigate('SecretDetail', { secretID }),
     [navigation],
   );
-  // Read through a ref so `copyEntry` stays stable: entries change on every stamp
-  // (viewed, copied), and a new callback would re-render every memoized row.
   const entriesByIdRef = useRef(entriesById);
   entriesByIdRef.current = entriesById;
   const copyEntry = useCallback(
     (id: string) => {
-      // A code-only login has no password: its copy button copies the 2FA code.
       const copy = entriesByIdRef.current.get(id)?.codeOnly ? copyTotpCode : copySecret;
       void copy(id).then((ok) => {
         if (ok) haptics.success();
@@ -366,6 +422,55 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     },
     [copySecret, copyTotpCode],
   );
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const startSelection = useCallback((id: string) => {
+    setSelectionMode(true);
+    setSelectedIds(new Set([id]));
+  }, []);
+  const toggleSelectAll = useCallback(() => {
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleEntryIds));
+    }
+  }, [allVisibleSelected, visibleEntryIds]);
+
+  const confirmBatchDelete = useCallback(() => {
+    if (selectedIdList.length === 0 || batchDeleting) return;
+    const count = selectedIdList.length;
+    haptics.warning();
+    confirm({
+      title: count === 1 ? 'Delete 1 entry?' : `Delete ${count} entries?`,
+      message:
+        count === 1
+          ? 'It will be moved to Recently deleted for 30 days.'
+          : `${count} items will be moved to Recently deleted for 30 days.`,
+      confirmText: 'Delete',
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setBatchDeleting(true);
+          try {
+            const moved = await batchDeleteEntries(selectedIdList);
+            if (moved > 0) {
+              haptics.warning();
+              exitSelection();
+            }
+          } finally {
+            setBatchDeleting(false);
+          }
+        })();
+      },
+    });
+  }, [batchDeleteEntries, batchDeleting, confirm, exitSelection, selectedIdList]);
+
   const scanCode = useCallback(() => navigation.navigate('TotpScan'), [navigation]);
   const enterCodeKey = useCallback(
     () => navigation.navigate('SecretEditor', { kind: 'login', totpManual: true }),
@@ -382,16 +487,18 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     [navigation],
   );
   const showWifiQr = useCallback(
-    (secretID: string) =>
-      // `showWifiQr` opens the detail screen's "Share network" sheet (SecretDetail param).
-      navigation.navigate('SecretDetail', { secretID, showWifiQr: true }),
+    (secretID: string) => navigation.navigate('SecretDetail', { secretID, showWifiQr: true }),
     [navigation],
   );
   const openRestore = useCallback(
-    // `section: 'restore'` puts Restore first on the Backup screen.
     () => navigation.navigate('Backup', { section: 'restore' }),
     [navigation],
   );
+  const openBackup = useCallback(
+    (section?: 'restore' | 'check') => navigation.navigate('Backup', section ? { section } : undefined),
+    [navigation],
+  );
+  const openSettings = useCallback(() => navigation.navigate('Settings'), [navigation]);
 
   const resetFilters = useCallback(() => {
     setActiveTag(null);
@@ -446,20 +553,26 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
           variant="grouped"
           isFirst={index === 0}
           isLast={index === section.data.length - 1}
+          selectionMode={selectionMode}
+          selected={selectionMode ? selectedIds.has(item[0].id) : false}
           onOpen={openEntry}
           onCopy={copyEntry}
           onLongPress={openQuickActions}
+          onToggleSelect={toggleSelect}
         />
       ) : (
         <GridRow
           row={item}
           columns={columns}
+          selectionMode={selectionMode}
+          selectedIds={selectedIds}
           onOpen={openEntry}
           onCopy={copyEntry}
           onLongPress={openQuickActions}
+          onToggleSelect={toggleSelect}
         />
       ),
-    [columns, copyEntry, openEntry, openQuickActions],
+    [columns, copyEntry, openEntry, openQuickActions, selectedIds, selectionMode, toggleSelect],
   );
   const renderSectionHeader = useCallback(
     ({ section }: { section: ListSection }) => <SectionHeader title={section.title} count={section.count} />,
@@ -470,53 +583,27 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
   // ---- pieces -----------------------------------------------------------------
 
   const isEmptyVault = !isLoading && entries.length === 0;
-  const canNudge = entries.length > 0 && !isSearching && !isFiltering;
-  // One setup callout at a time. Priority: backup error > backups not set up > autofill.
-  const backupBroken = !!backupError;
-  const backupNotSetUp =
-    backupOn === false && backupSnoozedUntil !== null && Date.now() >= backupSnoozedUntil;
-  const showAutofillNudge = autofillNeedsSetup && nudgeDismissed === false;
+  const canNudge = entries.length > 0 && !isSearching && !isFiltering && !selectionMode;
+  const { hasBanner } = useVaultBannerState(canNudge, nudgeDismissed, backupSnoozedUntil);
 
-  const nudge = !canNudge ? null : backupBroken ? (
-    <Callout
-      tone="danger"
-      title={`Backup failed: ${backupError}`}
-      body="Your latest changes aren’t backed up."
-      actionLabel="Tap to fix"
-      onAction={() => navigation.navigate('Backup')}
+  const nudge = (
+    <VaultBanners
+      canNudge={canNudge}
+      nudgeDismissed={nudgeDismissed}
+      backupSnoozedUntil={backupSnoozedUntil}
+      onDismissAutofill={dismissNudge}
+      onSnoozeBackup={snoozeBackupNudge}
+      onOpenBackup={openBackup}
+      onOpenSettings={openSettings}
       style={styles.nudge}
     />
-  ) : backupNotSetUp ? (
-    <Callout
-      icon="shield-checkmark-outline"
-      title="Turn on automatic backups"
-      body="Keep an encrypted copy of your vault in a folder you choose, so a lost phone doesn’t mean lost secrets."
-      actionLabel="Set up backups"
-      onAction={() => navigation.navigate('Backup')}
-      onDismiss={snoozeBackupNudge}
-      style={styles.nudge}
-    />
-  ) : showAutofillNudge ? (
-    <Callout
-      icon="key-outline"
-      title="Fill passwords automatically"
-      body="Secret Vault can offer your logins in apps and browsers, unlocked with your fingerprint or screen lock."
-      actionLabel="Set up autofill"
-      onAction={() => navigation.navigate('Settings')}
-      onDismiss={dismissNudge}
-      style={styles.nudge}
-    />
-  ) : null;
+  );
 
-  // Animate rows appearing, leaving or moving (filters, sort, pin, delete/undo, imports)
-  // and the setup callout coming and going. Skipped on the first render, the initial load,
-  // while searching (every keystroke) and for long lists, where LayoutAnimation is costly.
-  const hasNudge = !!nudge;
   const layoutSignature = useMemo(
     () =>
       sections.map((s) => `${s.key}:${s.data.map((r) => r.map((e) => e.id).join('+')).join(',')}`).join('|') +
-      `#${hasNudge ? 1 : 0}`,
-    [sections, hasNudge],
+      `#${hasBanner ? 1 : 0}`,
+    [sections, hasBanner],
   );
   const rowCount = sections.reduce((sum, s) => sum + s.data.length, 0);
   const lastSignature = useRef<string | null>(null);
@@ -556,7 +643,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     />
   );
 
-  const listEndPadding = FAB_CLEARANCE + (hasPendingUndo ? UNDO_LIFT : 0);
+  const listEndPadding = (selectionMode ? 24 : FAB_CLEARANCE) + (hasPendingUndo ? UNDO_LIFT : 0);
 
   const list = (header: React.ReactElement | null, contentStyle: object) => (
     <SectionList<SecretSummary[], ListSection>
@@ -593,13 +680,21 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
         entry={quickActionsId ? (entriesById.get(quickActionsId) ?? null) : null}
         onClose={closeQuickActions}
         onEdit={editDraft}
+        onSelectMultiple={startSelection}
         onShowWifiQr={showWifiQr}
+      />
+      <BatchOrganizeSheet
+        visible={batchOrganizeOpen && selectionMode && !sessionLocked}
+        selectedIds={selectedIdList}
+        folders={folders}
+        allTags={allTags}
+        onClose={() => setBatchOrganizeOpen(false)}
+        onApplied={exitSelection}
       />
     </>
   );
 
-  const fab = isLoading ? null : codesMode ? (
-    // With no codes yet, the empty state carries the add actions.
+  const bottomControls = isLoading ? null : codesMode ? (
     hasAnyCodes ? (
       <Fab
         label="Add code"
@@ -609,7 +704,18 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
         bottomOffset={hasPendingUndo ? UNDO_LIFT : 0}
       />
     ) : null
-  ) : isEmptyVault ? null : (
+  ) : isEmptyVault ? null : selectionMode ? (
+    <BatchSelectionBar
+      selectedCount={selectedIds.size}
+      allSelected={allVisibleSelected}
+      busy={batchDeleting}
+      bottomOffset={hasPendingUndo ? UNDO_LIFT : 0}
+      onToggleSelectAll={toggleSelectAll}
+      onMove={() => setBatchOrganizeOpen(true)}
+      onDelete={confirmBatchDelete}
+      onDone={exitSelection}
+    />
+  ) : (
     <Fab label="New" accessibilityLabel="New entry" onPress={openNew} bottomOffset={hasPendingUndo ? UNDO_LIFT : 0} />
   );
 
@@ -630,7 +736,6 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     />
   );
 
-  // Loading: stay blank and calm behind the lock overlay (no empty-state flash).
   if (isLoading && entries.length === 0) {
     return <View style={styles.flex} />;
   }
@@ -671,6 +776,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
         >
           <EmptyState icon="alert-circle-outline" title="Couldn’t open your vault" body={loadError}>
             <Button title="Try again" icon="refresh" size="lg" onPress={() => void retryLoad()} />
+            <IndexRecoveryCard />
           </EmptyState>
         </ScrollView>
         {overlays}
@@ -777,9 +883,9 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
               />
             </Section>
           </ScrollView>
-          {codesMode ? codesList(null, styles.mainPaneContent) : list(nudge, styles.mainPaneContent)}
+          {codesMode ? codesList(null, styles.mainPaneContent) : list(hasBanner ? nudge : null, styles.mainPaneContent)}
         </View>
-        {fab}
+        {bottomControls}
         {overlays}
       </FadeIn>
     );
@@ -803,7 +909,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
           styles.compactContent,
           responsive.isWide && { maxWidth: responsive.readableMaxWidth },
         ])}
-        {fab}
+        {bottomControls}
         {overlays}
       </FadeIn>
     );
@@ -823,7 +929,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
         onOpenFilters={openFilters}
       />
       <ActiveFilterChips filters={activeFilters} />
-      {nudge}
+      {hasBanner ? nudge : null}
     </View>
   );
 
@@ -834,7 +940,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
         styles.compactContent,
         responsive.isWide && { maxWidth: responsive.readableMaxWidth },
       ])}
-      {fab}
+      {bottomControls}
       {overlays}
     </FadeIn>
   );

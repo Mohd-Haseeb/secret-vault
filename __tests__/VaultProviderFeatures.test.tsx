@@ -8,10 +8,13 @@ import { useVault, VaultProvider } from '../src/vault/VaultProvider';
 const mockStore = new Map<string, string>();
 const mockFiles = new Map<string, string>();
 const mockGetPendingSaves = jest.fn();
+const mockPendingState: { listed: { id: string; password?: string }[] } = { listed: [] };
+const mockClearCredentials = jest.fn(async (..._args: unknown[]) => undefined);
 const mockDiscardPendingSave = jest.fn();
 const mockConsumeUsageEvents = jest.fn();
 const mockSetAutofillOptions = jest.fn();
 const mockUpsert = jest.fn();
+const mockRemoveCredential = jest.fn();
 const mockAddWifi = jest.fn();
 const mockShareAsync = jest.fn();
 const mockWriteWifiQr = jest.fn();
@@ -85,8 +88,8 @@ jest.mock('../modules/vault-autofill', () => ({
   copySensitiveText: async () => false,
   replaceAutofillCredentials: async () => undefined,
   upsertAutofillCredential: (...a: unknown[]) => mockUpsert(...a),
-  removeAutofillCredential: async () => undefined,
-  clearAutofillCredentials: async () => undefined,
+  removeAutofillCredential: (...a: unknown[]) => mockRemoveCredential(...a),
+  clearAutofillCredentials: (...a: unknown[]) => mockClearCredentials(...a),
   isAutofillSupported: () => false,
   isAutofillServiceSelected: async () => false,
   openAutofillSettings: async () => true,
@@ -95,8 +98,20 @@ jest.mock('../modules/vault-autofill', () => ({
   getBrowserAutofillModes: async () => [],
   openBrowserAutofillSettings: async () => true,
   getPendingSaves: (...a: unknown[]) => mockGetPendingSaves(...a),
+  listPendingSaves: async (...a: unknown[]) => {
+    mockPendingState.listed = ((await mockGetPendingSaves(...a)) ?? []) as { id: string; password?: string }[];
+    return mockPendingState.listed;
+  },
+  getPendingSavePassword: async (id: string) =>
+    mockPendingState.listed.find((p) => p.id === id)?.password ?? null,
   discardPendingSave: (...a: unknown[]) => mockDiscardPendingSave(...a),
   consumeAutofillUsageEvents: (...a: unknown[]) => mockConsumeUsageEvents(...a),
+  consumeVerifiedAppEvents: async () => [],
+  getUnsyncedPasskeys: async () => [],
+  markPasskeysSynced: async () => undefined,
+  upsertNativePasskeys: async () => undefined,
+  removeNativePasskey: async () => undefined,
+  upsertAutofillCredentials: async () => undefined,
   setAutofillOptions: (...a: unknown[]) => mockSetAutofillOptions(...a),
   deriveKeyPbkdf2Native: async (password: string, salt: string, iterations: number) =>
     require('crypto')
@@ -145,6 +160,7 @@ beforeEach(() => {
   mockDiscardPendingSave.mockResolvedValue(undefined);
   mockSetAutofillOptions.mockResolvedValue(undefined);
   mockUpsert.mockResolvedValue(undefined);
+  mockRemoveCredential.mockResolvedValue(undefined);
   mockAddWifi.mockResolvedValue('saved');
   mockShareAsync.mockResolvedValue(undefined);
   mockWriteWifiQr.mockResolvedValue('file:///cache/wifi-share/Wi-Fi%20HomeNet.png');
@@ -226,7 +242,7 @@ describe('VaultProvider features', () => {
   it('rejects invalid 2FA secrets and wifi without ssid', async () => {
     await mount();
     expect(await save(login({ totp: 'otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP' }))).toBe(false);
-    expect(vault.statusMessage?.text).toBe("That 2FA secret isn't valid");
+    expect(vault.statusMessage?.text).toBe("That 2FA secret isn’t valid");
     const wifi = { ...createEmptyDraft('wifi'), label: 'Home', secret: 'pw12345678' };
     expect(await save(wifi)).toBe(false);
     wifi.fields = wifi.fields.map((f) => (f.key === 'ssid' ? { ...f, value: 'HomeNet' } : f));
@@ -282,7 +298,7 @@ describe('VaultProvider features', () => {
     expect(draft!.secretFields.find((f) => f.key === 'pin')?.value).toBe('');
   });
 
-  it('deletes every key and undo restores the full bundle', async () => {
+  it('soft-deletes to trash keeping keys, undo restores, and permanent delete clears every key', async () => {
     await mount();
     await save(login({ totp: 'JBSWY3DPEHPK3PXP' }));
     const id = vault.entries[0].id;
@@ -291,14 +307,27 @@ describe('VaultProvider features', () => {
     await act(async () => {
       expect(await vault.deleteSecret(id)).toBe(true);
     });
-    expect(keysFor(id)).toEqual([]);
+    expect(vault.entries).toHaveLength(0);
+    expect(vault.trashedEntries).toHaveLength(1);
+    expect(keysFor(id)).toHaveLength(3);
     await act(async () => {
       await vault.undoDelete();
     });
+    expect(vault.entries).toHaveLength(1);
+    expect(vault.trashedEntries).toHaveLength(0);
     expect(keysFor(id)).toHaveLength(3);
     for (const key of keysFor(id)) {
       expect(mockStore.get(key)).toBe(before.get(key));
     }
+
+    await act(async () => {
+      expect(await vault.deleteSecret(id)).toBe(true);
+    });
+    await act(async () => {
+      expect(await vault.permanentlyDeleteSecret(id)).toBe(true);
+    });
+    expect(vault.trashedEntries).toHaveLength(0);
+    expect(keysFor(id)).toEqual([]);
   });
 
   it('records viewed / copied metadata without touching updatedAt', async () => {
@@ -316,7 +345,8 @@ describe('VaultProvider features', () => {
 
   it('analyzes password health', async () => {
     await mount();
-    await save(login({ label: 'A', secret: 'abc' }));
+    // Short but not in the bundled common-password list ('abc' would count as common).
+    await save(login({ label: 'A', secret: 'qz7k' }));
     await save(login({ label: 'B', secret: 'Shared-Passw0rd-xyz!', websites: 'b.com' }));
     await save(login({ label: 'C', secret: 'Shared-Passw0rd-xyz!', websites: 'c.com', totp: 'JBSWY3DPEHPK3PXP' }));
     let report: Awaited<ReturnType<Vault['analyzePasswordHealth']>> = null;
@@ -325,6 +355,7 @@ describe('VaultProvider features', () => {
     });
     expect(report!.checkedCount).toBe(3);
     expect(report!.weak).toHaveLength(1);
+    expect(report!.common).toHaveLength(0);
     expect(report!.reused).toHaveLength(1);
     expect(report!.withoutTotp).toHaveLength(2);
     expect(report!.score).toBe(0);
@@ -429,6 +460,446 @@ describe('VaultProvider features', () => {
     });
     expect(mockDiscardPendingSave).toHaveBeenCalledWith('p0');
     expect(vault.pendingSaves).toEqual([]);
+  });
+
+  describe('one-tap autofill saves (pending saves with a targetId)', () => {
+    let foreground: () => Promise<void>;
+    let pendingNative: Record<string, unknown>[];
+
+    beforeEach(() => {
+      const { AppState } = require('react-native');
+      let listener: ((state: string) => void) | null = null;
+      jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+        _event: string,
+        cb: (state: string) => void,
+      ) => {
+        listener = cb;
+        return { remove: jest.fn() };
+      }) as never);
+      foreground = async () => {
+        await act(async () => {
+          listener!('background');
+          listener!('active');
+        });
+      };
+      // Behaves like the native store: discard removes the item.
+      pendingNative = [];
+      mockGetPendingSaves.mockImplementation(async () => pendingNative.map((p) => ({ ...p })));
+      mockDiscardPendingSave.mockImplementation(async (id: string) => {
+        pendingNative = pendingNative.filter((p) => p.id !== id);
+      });
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('creates a new login under the native id without asking, and lists only reviews', async () => {
+      pendingNative = [
+        {
+          id: 'p-new',
+          username: 'me@x.com',
+          password: 'captured-pw-1',
+          webDomain: 'github.com',
+          packageName: null,
+          displayName: 'github.com',
+          createdAt: 1,
+          targetId: 'secret_t1',
+        },
+        {
+          id: 'p-review',
+          username: 'someone',
+          password: 'pw',
+          webDomain: 'bank.com',
+          packageName: 'com.shady.webview',
+          displayName: 'bank.com',
+          createdAt: 2,
+          targetId: null,
+        },
+      ];
+      await mount();
+      await waitFor(() => expect(vault.entries).toHaveLength(1));
+      const entry = vault.entries[0];
+      expect(entry).toMatchObject({
+        id: 'secret_t1',
+        kind: 'login',
+        label: 'GitHub',
+        needsReview: true,
+        username: 'me@x.com',
+        websites: ['github.com'],
+        historyCount: 0,
+      });
+      expect(mockStore.get('local-secret-vault.secret.secret_t1')).toBe('captured-pw-1');
+      expect(mockUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'secret_t1', password: 'captured-pw-1' }),
+      );
+      expect(mockRemoveCredential).not.toHaveBeenCalled();
+      expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-new');
+      expect(mockDiscardPendingSave).not.toHaveBeenCalledWith('p-review');
+      await waitFor(() => expect(vault.pendingSaves.map((p) => p.id)).toEqual(['p-review']));
+      expect(vault.statusMessage).toEqual({
+        tone: 'success',
+        text: 'Saved login for github.com',
+        entryId: 'secret_t1',
+      });
+    });
+
+    it('clears the review marker when the entry is reviewed, and when saved in the editor', async () => {
+      pendingNative = [
+        { id: 'p1', username: 'a@x.com', password: 'pw-1', webDomain: 'accounts.google.com', packageName: null, displayName: 'accounts.google.com', createdAt: 1, targetId: 'secret_r1' },
+      ];
+      await mount();
+      await waitFor(() => expect(vault.entries).toHaveLength(1));
+      expect(vault.entries[0]).toMatchObject({ label: 'Google', needsReview: true });
+      await act(async () => {
+        await vault.markEntryReviewed('secret_r1');
+      });
+      expect(vault.entries[0].needsReview).toBeUndefined();
+      const stored = JSON.parse(mockStore.get('local-secret-vault.entries') ?? '[]');
+      if (Array.isArray(stored) && stored.length) expect(stored[0].needsReview).toBeUndefined();
+    });
+
+    it('clears the review marker when the entry is saved in the editor', async () => {
+      pendingNative = [
+        { id: 'p1', username: 'a@x.com', password: 'pw-1', webDomain: 'github.com', packageName: null, displayName: 'github.com', createdAt: 1, targetId: 'secret_r2' },
+      ];
+      await mount();
+      await waitFor(() => expect(vault.entries[0]?.needsReview).toBe(true));
+      let draft!: SecretDraft;
+      await act(async () => {
+        draft = (await vault.loadDraftForEditing(vault.entries[0]))!;
+      });
+      await save({ ...draft, label: 'My GitHub' });
+      expect(vault.entries[0]).toMatchObject({ label: 'My GitHub' });
+      expect(vault.entries[0].needsReview).toBeUndefined();
+    });
+
+    it('updates an existing login in place, keeping the old password in history', async () => {
+      await mount();
+      await save(login({ secret: 'old-password-1', totp: 'jbsw y3dp ehpk 3pxp' }));
+      const { id } = vault.entries[0];
+      mockUpsert.mockClear();
+      pendingNative = [
+        {
+          id: 'p-upd',
+          username: 'me@x.com',
+          password: 'new-password-2',
+          webDomain: 'github.com',
+          displayName: 'github.com',
+          createdAt: 5,
+          targetId: id,
+        },
+      ];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-upd'));
+      expect(vault.entries).toHaveLength(1);
+      expect(vault.entries[0].historyCount).toBe(1);
+      expect(mockStore.get(`local-secret-vault.secret.${id}`)).toBe('new-password-2');
+      expect(
+        JSON.parse(mockStore.get(`local-secret-vault.history.${id}`)!)[0].value,
+      ).toBe('old-password-1');
+      // 2FA kept, and mirrored with the new password.
+      expect(mockStore.has(`local-secret-vault.totp.${id}`)).toBe(true);
+      expect(mockUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ id, password: 'new-password-2', totp: expect.any(String) }),
+      );
+      expect(vault.pendingSaves).toEqual([]);
+      expect(vault.statusMessage?.text).toBe('Updated password for github.com');
+      expect(vault.statusMessage?.entryId).toBe(id);
+      // An update doesn't mark an existing entry as new.
+      expect(vault.entries[0].needsReview).toBeUndefined();
+    });
+
+    it('updates the login JS matches and removes the native orphan it was saved to', async () => {
+      await mount();
+      await save(login({ secret: 'old-password-1' }));
+      const { id } = vault.entries[0];
+      pendingNative = [
+        {
+          id: 'p-orphan',
+          username: 'ME@x.com',
+          password: 'new-password-3',
+          webDomain: 'gist.github.com',
+          displayName: 'gist.github.com',
+          createdAt: 5,
+          targetId: 'secret_native_only',
+        },
+      ];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-orphan'));
+      expect(vault.entries.map((e) => e.id)).toEqual([id]);
+      expect(mockStore.get(`local-secret-vault.secret.${id}`)).toBe('new-password-3');
+      expect(mockRemoveCredential).toHaveBeenCalledWith('secret_native_only');
+    });
+
+    it('applies once when load and foreground refresh at the same time', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      pendingNative = [
+        {
+          id: 'p-once',
+          username: 'me@x.com',
+          password: 'captured-pw-1',
+          webDomain: 'github.com',
+          displayName: 'github.com',
+          createdAt: 1,
+          targetId: 'secret_once',
+        },
+      ];
+      const snapshot = pendingNative.map((p) => ({ ...p }));
+      mockGetPendingSaves.mockImplementationOnce(async () => {
+        await gate;
+        return snapshot;
+      });
+      await mount();
+      await foreground();
+      await act(async () => {
+        release();
+      });
+      await waitFor(() => expect(vault.entries).toHaveLength(1));
+      // The foreground call arrived mid-run: one re-read, nothing applied twice.
+      expect(mockGetPendingSaves).toHaveBeenCalledTimes(2);
+      expect(mockDiscardPendingSave).toHaveBeenCalledTimes(1);
+      expect(
+        mockUpsert.mock.calls.filter(([c]) => (c as { id: string }).id === 'secret_once'),
+      ).toHaveLength(1);
+    });
+
+    it('leaves a failed one for the sheet; dismissing it removes the native copy', async () => {
+      const SecureStore = require('expo-secure-store');
+      await mount();
+      await save(login({ secret: 'old-password-1' }));
+      const { id } = vault.entries[0];
+      // The vault value can't be read, so the update must not happen.
+      SecureStore.getItemAsync.mockImplementation(async (key: string) => {
+        if (key === `local-secret-vault.secret.${id}`) throw new Error('keystore');
+        return mockStore.get(key) ?? null;
+      });
+      pendingNative = [
+        {
+          id: 'p-fail',
+          username: 'me@x.com',
+          password: 'new-password-4',
+          webDomain: 'github.com',
+          displayName: 'github.com',
+          createdAt: 5,
+          targetId: id,
+        },
+      ];
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await foreground();
+      await waitFor(() => expect(vault.pendingSaves.map((p) => p.id)).toEqual(['p-fail']));
+      expect(vault.pendingSaves[0].targetId).toBe(id);
+      expect(mockDiscardPendingSave).not.toHaveBeenCalled();
+      expect(mockStore.get(`local-secret-vault.secret.${id}`)).toBe('old-password-1');
+
+      // Dismissed: the native copy (already holding the new password) is re-mirrored
+      // from the vault once the value is readable again.
+      SecureStore.getItemAsync.mockImplementation(async (key: string) => mockStore.get(key) ?? null);
+      mockUpsert.mockClear();
+      await act(async () => {
+        await vault.dismissPendingSave('p-fail');
+      });
+      expect(mockUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ id, password: 'old-password-1' }),
+      );
+      expect(vault.pendingSaves).toEqual([]);
+    });
+
+    const capture = (over: Record<string, unknown>) => ({
+      id: 'p-x',
+      username: 'me@x.com',
+      password: 'captured-pw-1',
+      webDomain: 'github.com',
+      packageName: null,
+      displayName: 'github.com',
+      createdAt: 1,
+      targetId: 'secret_n1',
+      ...over,
+    });
+
+    it('picks a label no other entry has: site, then site (username), then a number', async () => {
+      await mount();
+      await save(login({ label: 'GitHub', websites: 'example.org', username: 'first' }));
+      pendingNative = [capture({ id: 'p1', username: 'second', targetId: 'secret_n1', createdAt: 1 })];
+      await foreground();
+      await waitFor(() => expect(vault.entries).toHaveLength(2));
+      expect(vault.entries.map((e) => e.label)).toContain('GitHub (second)');
+      pendingNative = [capture({ id: 'p2', username: 'second', webDomain: 'github.com', targetId: 'secret_n2', createdAt: 2, password: 'x' })];
+      // Same username on the same site updates; a third account takes the number.
+      pendingNative = [capture({ id: 'p3', username: 'third', targetId: 'secret_n3', createdAt: 3 })];
+      await foreground();
+      await waitFor(() => expect(vault.entries).toHaveLength(3));
+      expect(vault.entries.map((e) => e.label)).toContain('GitHub (third)');
+      // The username variant is taken too: falls back to the number.
+      pendingNative = [capture({ id: 'p4', username: 'third ', webDomain: 'github.com', packageName: null, targetId: 'secret_n4', createdAt: 4 })];
+      await save(login({ label: 'GitHub (fourth)', username: 'zz', websites: 'zz.com' }));
+      pendingNative = [capture({ id: 'p5', username: 'fourth', webDomain: 'a.github.com', targetId: 'secret_n5', createdAt: 5 })];
+      await foreground();
+      await waitFor(() => expect(vault.entries).toHaveLength(5));
+      expect(vault.entries.find((e) => e.id === 'secret_n5')?.label).toBe('GitHub 2');
+    });
+
+    it('does not write, add history or toast when the captured password is unchanged', async () => {
+      await mount();
+      await save(login({ secret: 'same-password-1' }));
+      const { id, updatedAt } = vault.entries[0];
+      mockUpsert.mockClear();
+      const SecureStore = require('expo-secure-store');
+      const writes = () =>
+        SecureStore.setItemAsync.mock.calls.filter(([k]: [string]) => k.includes(id)).length;
+      const before = writes();
+      pendingNative = [capture({ id: 'p-same', password: 'same-password-1', targetId: id })];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-same'));
+      expect(writes()).toBe(before);
+      expect(vault.entries[0].updatedAt).toBe(updatedAt);
+      expect(vault.entries[0].historyCount ?? 0).toBe(0);
+      expect(vault.statusMessage?.text).not.toBe('Updated password for github.com');
+    });
+
+    it('stores captured app certs on create and unions them into an existing entry', async () => {
+      const certA = 'A'.repeat(43);
+      const certB = 'B'.repeat(43);
+      await mount();
+      pendingNative = [
+        capture({ id: 'p-app', webDomain: null, packageName: 'com.example.app', displayName: 'Example', targetId: 'secret_app', appCerts: { 'com.example.app': [certA] } }),
+      ];
+      await foreground();
+      await waitFor(() => expect(vault.entries).toHaveLength(1));
+      expect(vault.entries[0].appCerts).toEqual({ 'com.example.app': [certA] });
+      pendingNative = [
+        capture({ id: 'p-app2', webDomain: null, packageName: 'com.example.app', displayName: 'Example', targetId: 'secret_app', password: 'newer-pw', appCerts: { 'com.example.app': [certB] }, createdAt: 9 }),
+      ];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-app2'));
+      // A package that already has certs never gains a second signer without device auth.
+      expect(vault.entries[0].appCerts).toEqual({ 'com.example.app': [certA] });
+    });
+
+    it('adds captured certs only for a package that has none stored', async () => {
+      const certA = 'A'.repeat(43);
+      await mount();
+      await save(login({ label: 'Mixed', websites: 'github.com, com.example.app' }));
+      const id = vault.entries[0].id;
+      pendingNative = [
+        capture({ id: 'p-cert', webDomain: null, packageName: 'com.example.app', displayName: 'Example', targetId: id, password: 'other-pw', appCerts: { 'com.example.app': [certA] } }),
+      ];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-cert'));
+      expect(vault.entries[0].appCerts).toEqual({ 'com.example.app': [certA] });
+    });
+
+    it('carries appCerts of a review save into the draft and the updated entry', async () => {
+      const certA = 'A'.repeat(43);
+      await mount();
+      pendingNative = [
+        capture({ id: 'p-rev', webDomain: null, packageName: 'dev.foo.app', displayName: 'Foo', targetId: null, appCerts: { 'dev.foo.app': [certA] } }),
+      ];
+      await foreground();
+      await waitFor(() => expect(vault.pendingSaves).toHaveLength(1));
+      expect(vault.pendingSaves[0].appCerts).toEqual({ 'dev.foo.app': [certA] });
+      let draft: Awaited<ReturnType<typeof vault.draftFromPendingSave>> = null;
+      await act(async () => {
+        draft = await vault.draftFromPendingSave('p-rev');
+      });
+      expect(draft).toMatchObject({ websites: 'dev.foo.app', appCerts: { 'dev.foo.app': [certA] } });
+    });
+
+    it('applies a capture that arrives while a refresh is running', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockGetPendingSaves.mockImplementationOnce(async () => {
+        await gate;
+        return [];
+      });
+      await mount();
+      pendingNative = [capture({ id: 'p-late', targetId: 'secret_late' })];
+      await foreground();
+      await act(async () => {
+        release();
+      });
+      await waitFor(() => expect(vault.entries.map((e) => e.id)).toEqual(['secret_late']));
+    });
+
+    it('keeps autofill on, and the native store, while a saved login is still pending', async () => {
+      await mount();
+      pendingNative = [capture({ id: 'p-review', targetId: null })];
+      await foreground();
+      await waitFor(() => expect(vault.pendingSaves).toHaveLength(1));
+      let stayedOn = false;
+      await act(async () => {
+        stayedOn = await vault.setAutofillEnabled(false);
+      });
+      expect(stayedOn).toBe(true);
+      expect(mockClearCredentials).not.toHaveBeenCalled();
+      // The settings dialog explains it (Review / Turn off anyway), not a toast.
+      expect(vault.statusMessage).toBeNull();
+      expect(vault.getPendingSaveCount()).toBe(1);
+    });
+
+    it('re-shows the pending sheet on a review request', async () => {
+      await mount();
+      const before = vault.pendingReviewRequest;
+      act(() => vault.requestPendingSaveReview());
+      expect(vault.pendingReviewRequest).toBe(before + 1);
+    });
+
+    it('turn off anyway discards the waiting saves, then wipes', async () => {
+      await mount();
+      pendingNative = [capture({ id: 'p-review', targetId: null })];
+      await foreground();
+      await waitFor(() => expect(vault.pendingSaves).toHaveLength(1));
+      let stayedOn = true;
+      await act(async () => {
+        stayedOn = await vault.setAutofillEnabled(false, { discardPending: true });
+      });
+      expect(stayedOn).toBe(false);
+      expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-review');
+      expect(vault.pendingSaves).toEqual([]);
+      expect(mockClearCredentials).toHaveBeenCalled();
+    });
+
+    it('never wipes when the pending list cannot be read', async () => {
+      await mount();
+      pendingNative = [capture({ id: 'p-review', targetId: null })];
+      await foreground();
+      await waitFor(() => expect(vault.pendingSaves).toHaveLength(1));
+      mockGetPendingSaves.mockImplementation(async () => {
+        throw new Error('keystore hiccup');
+      });
+      let stayedOn = false;
+      await act(async () => {
+        stayedOn = await vault.setAutofillEnabled(false, { discardPending: true });
+      });
+      expect(stayedOn).toBe(true);
+      expect(mockClearCredentials).not.toHaveBeenCalled();
+      expect(mockDiscardPendingSave).not.toHaveBeenCalled();
+      // The previous list is kept.
+      expect(vault.pendingSaves).toHaveLength(1);
+      expect(vault.statusMessage?.text).toMatch(/Could not read the saved logins/);
+      await act(async () => {
+        stayedOn = await vault.setAutofillEnabled(false);
+      });
+      expect(stayedOn).toBe(true);
+      expect(mockClearCredentials).not.toHaveBeenCalled();
+    });
+
+    it('applies captured logins first when autofill is turned off, then clears', async () => {
+      await mount();
+      pendingNative = [capture({ id: 'p-turnoff', targetId: 'secret_off' })];
+      let stayedOn = true;
+      await act(async () => {
+        stayedOn = await vault.setAutofillEnabled(false);
+      });
+      expect(stayedOn).toBe(false);
+      expect(vault.entries.map((e) => e.id)).toContain('secret_off');
+      expect(mockClearCredentials).toHaveBeenCalled();
+    });
   });
 
   it('applies autofill usage events as lastAutofilledAt (max per id)', async () => {
@@ -541,7 +1012,7 @@ describe('VaultProvider features', () => {
       joined = await vault.joinWifiNetwork(id);
     });
     expect(joined).toBe(false);
-    expect(vault.statusMessage?.text).toContain("can't add this network");
+    expect(vault.statusMessage?.text).toContain("can’t add this network");
   });
 
   it('does not try to join an entry that is not a Wi-Fi network', async () => {
@@ -632,7 +1103,7 @@ describe('VaultProvider features', () => {
       uri = await vault.exportBackup('a long enough password');
     });
     expect(uri).toBeNull();
-    expect(vault.statusMessage?.text).toContain("couldn't be read");
+    expect(vault.statusMessage?.text).toContain("couldn’t be read");
     expect(mockFiles.size).toBe(0);
   });
 

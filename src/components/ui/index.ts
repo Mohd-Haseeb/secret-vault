@@ -1,6 +1,7 @@
 /** Design-system primitives. See docs/DESIGN.md before adding screen-local variants. */
 export { default as Button } from './Button';
 export { default as Callout } from './Callout';
+export { useConfirm } from './confirm';
 export { default as EmptyState } from './EmptyState';
 export { default as Fab } from './Fab';
 export { haptics } from './haptics';

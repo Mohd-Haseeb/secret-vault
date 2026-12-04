@@ -1,5 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { PasswordOptions } from '../types';
+import {
+  clampWordCount,
+  defaultPassphraseOptions,
+  PassphraseOptions,
+  PassphraseSeparator,
+  SEPARATOR_CHARS,
+} from '../vault/passphrase';
 import { defaultPasswordOptions } from '../vault/vaultHelpers';
 
 /**
@@ -66,4 +73,67 @@ export async function saveGeneratorOptions(options: PasswordOptions): Promise<vo
 /** Tests only. */
 export function resetGeneratorOptionsCacheForTests() {
   cached = null;
+  cachedPassphrase = null;
+}
+
+// ---- Passphrase mode (separate keys, so the stored password options stay as they were) ----
+
+const MODE_KEY = 'local-secret-vault.generatorMode';
+const PASSPHRASE_KEY = 'local-secret-vault.passphraseOptions';
+
+export type GeneratorMode = 'password' | 'passphrase';
+
+const SEPARATORS = Object.keys(SEPARATOR_CHARS) as PassphraseSeparator[];
+
+export function sanitizePassphraseOptions(raw: unknown): PassphraseOptions {
+  const input = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const d = defaultPassphraseOptions;
+  return {
+    words: typeof input.words === 'number' ? clampWordCount(input.words) : d.words,
+    separator: SEPARATORS.includes(input.separator as PassphraseSeparator)
+      ? (input.separator as PassphraseSeparator)
+      : d.separator,
+    capitalize: typeof input.capitalize === 'boolean' ? input.capitalize : d.capitalize,
+    addNumber: typeof input.addNumber === 'boolean' ? input.addNumber : d.addNumber,
+  };
+}
+
+export type PassphrasePrefs = { mode: GeneratorMode; passphrase: PassphraseOptions };
+
+let cachedPassphrase: PassphrasePrefs | null = null;
+
+export function getCachedPassphrasePrefs(): PassphrasePrefs {
+  return cachedPassphrase ?? { mode: 'password', passphrase: defaultPassphraseOptions };
+}
+
+export async function loadPassphrasePrefs(): Promise<PassphrasePrefs> {
+  if (cachedPassphrase) return cachedPassphrase;
+  try {
+    const [mode, payload] = await Promise.all([
+      AsyncStorage.getItem(MODE_KEY),
+      AsyncStorage.getItem(PASSPHRASE_KEY),
+    ]);
+    cachedPassphrase = {
+      mode: mode === 'passphrase' ? 'passphrase' : 'password',
+      passphrase: sanitizePassphraseOptions(payload ? JSON.parse(payload) : null),
+    };
+  } catch {
+    cachedPassphrase = { mode: 'password', passphrase: defaultPassphraseOptions };
+  }
+  return cachedPassphrase;
+}
+
+export async function savePassphrasePrefs(prefs: PassphrasePrefs): Promise<void> {
+  cachedPassphrase = {
+    mode: prefs.mode === 'passphrase' ? 'passphrase' : 'password',
+    passphrase: sanitizePassphraseOptions(prefs.passphrase),
+  };
+  try {
+    await Promise.all([
+      AsyncStorage.setItem(MODE_KEY, cachedPassphrase.mode),
+      AsyncStorage.setItem(PASSPHRASE_KEY, JSON.stringify(cachedPassphrase.passphrase)),
+    ]);
+  } catch {
+    // Forgetting the generator settings is harmless.
+  }
 }

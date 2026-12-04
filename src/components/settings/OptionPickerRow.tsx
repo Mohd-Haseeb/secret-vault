@@ -72,7 +72,9 @@ function OptionPickerRow<T extends string>({
                     color={selected ? colors.accent : colors.textFaint}
                   />
                 }
-                accessibilityLabel={`${option.label}${option.description ? `, ${option.description}` : ''}${selected ? ', selected' : ''}`}
+                accessibilityRole="radio"
+                selected={selected}
+                accessibilityLabel={`${option.label}${option.description ? `, ${option.description}` : ''}`}
                 onPress={() => {
                   if (!selected) haptics.selection();
                   onChange(option.value);

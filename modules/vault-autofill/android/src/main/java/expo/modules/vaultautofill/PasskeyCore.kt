@@ -447,6 +447,25 @@ object PasskeyPolicy {
   fun rpIdAllowedForCreate(rpId: String, caller: PasskeyCaller): Boolean =
     if (caller.origin != null) rpIdAllowedForOrigin(rpId, caller.origin) else isPlausibleRpId(rpId)
 
+  /**
+   * True when [a] and [b] represent the same passkey slot (same rpId case-insensitively, same
+   * normalized userHandle, and same caller binding: equal origin for browsers, or equal
+   * appPackage + appCertSha256 for apps). Unbound passkeys never match.
+   */
+  fun sameSlot(a: StoredPasskey, b: StoredPasskey): Boolean {
+    if (!a.rpId.equals(b.rpId, ignoreCase = true)) return false
+    if (B64Url.normalize(a.userHandle) != B64Url.normalize(b.userHandle)) return false
+    return when {
+      a.origin != null && a.appPackage == null && a.appCertSha256 == null ->
+        b.appPackage == null && b.appCertSha256 == null && b.origin != null &&
+          a.origin.equals(b.origin, ignoreCase = true)
+      a.origin == null && a.appPackage != null && a.appCertSha256 != null ->
+        b.origin == null && b.appPackage == a.appPackage && b.appCertSha256 != null &&
+          MessageDigest.isEqual(a.appCertSha256.toByteArray(), b.appCertSha256.toByteArray())
+      else -> false
+    }
+  }
+
   /** Saved-password host for a browser caller (origin already verified) or null. */
   fun passwordHost(caller: PasskeyCaller): String? = caller.origin?.let { hostOfWebOrigin(it) }
 }

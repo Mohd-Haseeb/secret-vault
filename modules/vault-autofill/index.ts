@@ -48,6 +48,19 @@ export type NativePendingSave = {
   packageName?: string;
   displayName: string;
   createdAt: number;
+  /**
+   * Set when the service already saved this login natively (one-tap "Save"): the
+   * credential id it was written to, a new `secret_<uuid>` or an existing login. JS
+   * copies it into the vault under that id without asking. Absent (null from Android)
+   * for captures that need review in the app (embedded WebViews).
+   */
+  targetId?: string | null;
+  /**
+   * For a one-tap save captured in an app: SHA-256 (base64url) of the app's current signers,
+   * keyed by package, as stored natively with the login. JS copies it into the entry's
+   * `appCerts` so the app id stays classified as an app and the mirror keeps the binding.
+   */
+  appCerts?: Record<string, string[]> | null;
 };
 
 export type AutofillUsageEvent = {
@@ -135,9 +148,17 @@ type NativeVaultAutofill = {
   remove(id: string): Promise<void>;
   clear(): Promise<void>;
   copySensitive(text: string, clearAfterMs: number): Promise<boolean>;
+  clearSensitive?(): Promise<boolean>;
   setOptions(options: AutofillOptions): Promise<void>;
   getPendingSaves(): Promise<NativePendingSave[]>;
+  /** Metadata only (no passwords); rejects on a native read failure. */
+  listPendingSaves?(): Promise<NativePendingSaveMeta[]>;
+  /** One captured password; null when that pending save is gone; rejects on a read failure. */
+  getPendingSavePassword?(id: string): Promise<string | null>;
   discardPendingSave(id: string): Promise<void>;
+  getSaveExclusions?(): Promise<string[]>;
+  addSaveExclusion?(value: string): Promise<boolean>;
+  removeSaveExclusion?(value: string): Promise<boolean>;
   consumeUsageEvents(): Promise<AutofillUsageEvent[]>;
   listLaunchableApps?(): Promise<LaunchableApp[]>;
   getAppSigningCertHashes?(packageName: string): Promise<string[]>;
@@ -154,6 +175,19 @@ type NativeVaultAutofill = {
     saltBase64: string,
     iterations: number,
   ): Promise<string>;
+  /** Missing in builds made before native Argon2id existed. */
+  deriveKeyArgon2id?(
+    password: string,
+    saltBase64: string,
+    t: number,
+    m: number,
+    p: number,
+  ): Promise<string>;
+  pickBackupFolder?(): Promise<{ uri: string; label: string } | null>;
+  getBackupFolderLabel?(): Promise<string | null>;
+  listBackupFolder?(): Promise<string[]>;
+  writeBackupFile?(name: string, content: string): Promise<string>;
+  deleteBackupFile?(uriOrName: string): Promise<boolean>;
 };
 
 const native =
@@ -296,6 +330,19 @@ export async function copySensitiveText(
   }
 }
 
+/**
+ * Immediately clears any sensitive clip owned/scheduled by the native module
+ * and cancels its pending background clear timer.
+ */
+export async function clearSensitiveClipboard(): Promise<boolean> {
+  if (!native?.clearSensitive) return false;
+  try {
+    return await native.clearSensitive();
+  } catch {
+    return false;
+  }
+}
+
 /** Native autofill behaviour toggles (persisted natively). */
 export async function setAutofillOptions(options: AutofillOptions): Promise<void> {
   if (!native) return;
@@ -306,7 +353,40 @@ export async function setAutofillOptions(options: AutofillOptions): Promise<void
   }
 }
 
-/** Logins captured by the OS "save password" flow, oldest first. */
+/** A pending save without its password (see listPendingSaves). */
+export type NativePendingSaveMeta = Omit<NativePendingSave, 'password'>;
+
+/**
+ * Pending saves WITHOUT passwords, strict: rejects when the native store can't be read, so
+ * callers can tell "none" from "couldn't read" (autofill-off settle must not wipe on a read
+ * failure). Older native builds without `listPendingSaves` fall back to the full list with
+ * the passwords dropped here (still strict). [] without the native module (web, Expo Go, Jest).
+ */
+export async function listPendingSaves(): Promise<NativePendingSaveMeta[]> {
+  if (!native) return [];
+  if (native.listPendingSaves) {
+    return await native.listPendingSaves();
+  }
+  const full = await native.getPendingSaves();
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  return full.map(({ password, ...meta }) => meta);
+}
+
+/** The captured password of one pending save; null when it is gone. Rejects on a read failure. */
+export async function getPendingSavePassword(id: string): Promise<string | null> {
+  if (!native) return null;
+  if (native.getPendingSavePassword) {
+    return await native.getPendingSavePassword(id);
+  }
+  const full = await native.getPendingSaves();
+  const password = full.find((item) => item.id === id)?.password;
+  return typeof password === 'string' ? password : null;
+}
+
+/**
+ * Logins captured by the OS "save password" flow, oldest first, WITH passwords; [] on any
+ * failure. Prefer listPendingSaves + getPendingSavePassword.
+ */
 export async function getPendingSaves(): Promise<NativePendingSave[]> {
   if (!native) return [];
   try {
@@ -322,6 +402,38 @@ export async function discardPendingSave(id: string): Promise<void> {
     await native.discardPendingSave(id);
   } catch {
     // Nothing to discard.
+  }
+}
+
+/**
+ * Sites and apps the user chose "Never" for in the save prompt (Android). Typed strings:
+ * "web:example.com" (covers subdomains) or "app:com.example.app". Stored encrypted natively
+ * and forgotten when autofill is turned off. Only affects saving; filling is unchanged.
+ */
+export async function getSaveExclusions(): Promise<string[]> {
+  if (!native?.getSaveExclusions) return [];
+  try {
+    return await native.getSaveExclusions();
+  } catch {
+    return [];
+  }
+}
+
+export async function addSaveExclusion(value: string): Promise<boolean> {
+  if (!native?.addSaveExclusion) return false;
+  try {
+    return await native.addSaveExclusion(value);
+  } catch {
+    return false;
+  }
+}
+
+export async function removeSaveExclusion(value: string): Promise<boolean> {
+  if (!native?.removeSaveExclusion) return false;
+  try {
+    return await native.removeSaveExclusion(value);
+  } catch {
+    return false;
   }
 }
 
@@ -450,6 +562,33 @@ export async function deriveKeyPbkdf2Native(
 }
 
 /**
+ * Whether this build has a native Argon2id (Android: Bouncy Castle, iOS: libsodium).
+ * The pure-JS fallback is far too slow on Hermes to offer Argon2id exports without it.
+ */
+export function hasNativeArgon2id(): boolean {
+  return typeof native?.deriveKeyArgon2id === 'function';
+}
+
+/**
+ * Argon2id (v1.3), 32-byte key, base64; `m` in KiB. Null when unavailable or the native
+ * side refused (unsupported parameters, out of memory), so callers fall back to JS.
+ */
+export async function deriveKeyArgon2idNative(
+  password: string,
+  saltBase64: string,
+  t: number,
+  m: number,
+  p: number,
+): Promise<string | null> {
+  if (!native?.deriveKeyArgon2id) return null;
+  try {
+    return await native.deriveKeyArgon2id(password, saltBase64, t, m, p);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Whether "Join on this phone" can work here: Android 11+, or an iOS build made
  * with IOS_WIFI_JOIN=1. False on web, Expo Go and in Jest.
  */
@@ -468,5 +607,46 @@ export async function addWifiNetwork(network: WifiNetwork): Promise<WifiJoinResu
     return await native.addWifiNetwork(network);
   } catch {
     return 'failed';
+  }
+}
+
+/**
+ * iOS security-scoped folder picker for automatic backups (iCloud Drive, Proton Drive,
+ * On My iPhone, etc.). Null on Android/Expo Go/Jest or when cancelled.
+ */
+export async function pickIosBackupFolder(): Promise<{ uri: string; label: string } | null> {
+  if (Platform.OS !== 'ios' || !native?.pickBackupFolder) return null;
+  try {
+    return (await native.pickBackupFolder()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getIosBackupFolderLabel(): Promise<string | null> {
+  if (Platform.OS !== 'ios' || !native?.getBackupFolderLabel) return null;
+  try {
+    return (await native.getBackupFolderLabel()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listIosBackupFolder(): Promise<string[] | null> {
+  if (Platform.OS !== 'ios' || !native?.listBackupFolder) return null;
+  return await native.listBackupFolder();
+}
+
+export async function writeIosBackupFile(name: string, content: string): Promise<string | null> {
+  if (Platform.OS !== 'ios' || !native?.writeBackupFile) return null;
+  return await native.writeBackupFile(name, content);
+}
+
+export async function deleteIosBackupFile(uriOrName: string): Promise<boolean> {
+  if (Platform.OS !== 'ios' || !native?.deleteBackupFile) return false;
+  try {
+    return await native.deleteBackupFile(uriOrName);
+  } catch {
+    return false;
   }
 }

@@ -68,6 +68,11 @@
       android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection"
       android:theme="@style/VaultAutofill.Translucent" />
 
+    <!-- "Never" button of the save prompt; only our own immutable PendingIntent reaches it. -->
+    <receiver
+      android:name="expo.modules.vaultautofill.NeverSaveReceiver"
+      android:exported="false" />
+
     <!-- Clipboard auto-clear backstop (AlarmManager), so a clear survives process death. -->
     <receiver
       android:name="expo.modules.vaultautofill.ClipboardClearReceiver"

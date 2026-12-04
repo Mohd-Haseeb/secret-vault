@@ -151,6 +151,14 @@ Primitive behaviour worth knowing:
 - **Reveal**: eye toggle per secret field; revealed values in `textStyles.mono`; cleared when
   `lockVersion` changes.
 - **Delete**: `Alert` confirm with a destructive button → `deleteSecret` → Undo banner.
+- **Confirmations**: use `useConfirm()` from `src/components/ui` (wraps `Alert.alert`; the
+  confirm does nothing if the vault locked while the dialog was open; `actions` gives several
+  choices). Don't call `Alert.alert` directly for destructive actions, and never put an entry's
+  name or site in dialog text: an Alert can't be dismissed on lock and would show it above the
+  privacy screen.
+- **Lock**: the overlay shows a failed unlock inline ("Try again") and scrolls on short windows.
+  The editor drops its draft on lock and closes after unlock ("Editing was closed when the
+  vault locked.").
 - **Dialogs (Android)**: `Alert.alert` and the autofill dialogs share one Material 3 style
   (`SecretVault.AlertDialog` in the vault-autofill module, applied to the app theme by
   `plugins/withModernDialogs.js`): 28 dp corners, raised surface (navy in dark, white in

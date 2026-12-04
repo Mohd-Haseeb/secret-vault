@@ -4,6 +4,7 @@ import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import * as LocalAuthentication from 'expo-local-authentication';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   Animated,
   AppState,
   BackHandler,
@@ -19,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import FadeIn from '../../components/app/FadeIn';
 import IconButton from '../../components/IconButton';
 import StrengthMeter from '../../components/app/StrengthMeter';
+import { useBackupPasswordForm } from '../../components/app/useBackupPasswordForm';
 import { Button, Callout, haptics, ListRow, Section, TextField } from '../../components/ui';
 import { animateNextLayout, dur, motion, useReducedMotion } from '../../components/ui/motion';
 import { RootStackParamList } from '../../navigation/types';
@@ -72,6 +74,10 @@ const Hero: React.FC<{ icon: IconName; title: string; body: string; tint?: strin
   const { colors, textStyles } = useTheme();
   const styles = useStyles();
   const tint = tintProp ?? colors.accent;
+  // Each step mounts its own hero: say the new step's title so screen reader users know the page changed.
+  useEffect(() => {
+    AccessibilityInfo.announceForAccessibility(title);
+  }, [title]);
   return (
     <View style={styles.hero}>
       <View style={[styles.iconRing, { borderColor: tint }]}>
@@ -449,7 +455,7 @@ const ImportStep: React.FC<{ next: () => void; onStartFresh: () => void; navigat
       />
       {imported ? (
         <FadeIn rise>
-          <Callout tone="success" title={`${count} ${count === 1 ? 'item' : 'items'} in your vault`} />
+          <Callout tone="success" title={`${count} ${count === 1 ? 'entry' : 'entries'} in your vault`} />
         </FadeIn>
       ) : null}
     </Layout>
@@ -460,29 +466,16 @@ const BackupStep: React.FC<{ next: () => void; onDecline: () => void }> = ({ nex
   const { textStyles } = useTheme();
   const styles = useStyles();
   const status = useVaultState((s) => s.autoBackup);
-  const lockVersion = useVaultState((s) => s.lockVersion);
   const { chooseAutoBackupFolder, setAutoBackupPassword, runAutoBackupNow } = useVaultActions();
   const confirmRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const [show, setShow] = useState(AUTO_BACKUP_ENABLED_FOR_NEW_USERS);
-  const [pw, setPw] = useState('');
-  const [confirm, setConfirm] = useState('');
+  // Typed backup passwords don't survive a lock; the hook clears them.
+  const { pw, confirm, setPw, setConfirm, clear, onPwBlur, pwError, confirmError, valid } =
+    useBackupPasswordForm();
   const [busy, setBusy] = useState(false);
 
-  // Typed backup passwords don't survive a lock (the eye toggle could show them after).
-  const isFirstLockRender = useRef(true);
-  useEffect(() => {
-    if (isFirstLockRender.current) {
-      isFirstLockRender.current = false;
-      return;
-    }
-    setPw('');
-    setConfirm('');
-  }, [lockVersion]);
-
   const done = status.enabled && status.configured;
-  const tooShort = pw.length > 0 && pw.length < MIN_BACKUP_PASSWORD_LENGTH;
-  const mismatch = confirm.length > 0 && confirm !== pw && (confirm.length >= pw.length || !pw.startsWith(confirm));
-  const canSubmit = pw.length >= MIN_BACKUP_PASSWORD_LENGTH && pw === confirm && !busy;
+  const canSubmit = valid && !busy;
 
   const submit = async () => {
     if (!canSubmit) return;
@@ -493,8 +486,7 @@ const BackupStep: React.FC<{ next: () => void; onDecline: () => void }> = ({ nex
         haptics.warning();
         return;
       }
-      setPw('');
-      setConfirm('');
+      clear();
       if (await runAutoBackupNow()) haptics.success();
       else haptics.warning();
     } finally {
@@ -563,6 +555,7 @@ const BackupStep: React.FC<{ next: () => void; onDecline: () => void }> = ({ nex
                 label="Backup password"
                 value={pw}
                 onChangeText={setPw}
+                onBlur={onPwBlur}
                 secureToggle
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -572,7 +565,7 @@ const BackupStep: React.FC<{ next: () => void; onDecline: () => void }> = ({ nex
                 editable={!busy}
                 returnKeyType="next"
                 onSubmitEditing={() => confirmRef.current?.focus()}
-                error={tooShort && confirm.length > 0 ? `Use at least ${MIN_BACKUP_PASSWORD_LENGTH} characters.` : null}
+                error={pwError}
                 helper={`At least ${MIN_BACKUP_PASSWORD_LENGTH} characters. A long passphrase is easiest to remember.`}
               />
               <StrengthMeter password={pw} />
@@ -590,7 +583,7 @@ const BackupStep: React.FC<{ next: () => void; onDecline: () => void }> = ({ nex
                 editable={!busy}
                 returnKeyType="done"
                 onSubmitEditing={() => void submit()}
-                error={mismatch ? 'Passwords don’t match.' : null}
+                error={confirmError}
               />
               <Text style={[textStyles.footnote, styles.center]}>
                 You’ll confirm with your fingerprint, face or screen lock once.
@@ -672,7 +665,7 @@ const DoneStep: React.FC<{ backupDeclined: boolean; onFinish: () => void }> = ({
         <ListRow
           icon="albums-outline"
           title="Vault"
-          subtitle={count === 0 ? 'Empty. Add your first secret.' : `${count} ${count === 1 ? 'item' : 'items'}`}
+          subtitle={count === 0 ? 'Empty. Add your first entry.' : `${count} ${count === 1 ? 'entry' : 'entries'}`}
         />
       </Section>
     </Layout>

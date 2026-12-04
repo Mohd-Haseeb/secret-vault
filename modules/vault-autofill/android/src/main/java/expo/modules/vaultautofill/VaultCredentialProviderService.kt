@@ -12,6 +12,7 @@ import androidx.annotation.RequiresApi
 import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.CreateCredentialException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.provider.Action
 import androidx.credentials.provider.BeginCreateCredentialRequest
 import androidx.credentials.provider.BeginCreateCredentialResponse
 import androidx.credentials.provider.BeginCreatePasswordCredentialRequest
@@ -87,13 +88,17 @@ class VaultCredentialProviderService : CredentialProviderService() {
     val caller = CredentialCallers.resolve(this, info) ?: return BeginGetCredentialResponse()
 
     val entries = mutableListOf<CredentialEntry>()
+    val actions = mutableListOf<Action>()
+    val metas by lazy { store.listMeta() }
+    var offerSearchPassword = false
     for (option in request.beginGetCredentialOptions) {
       when (option) {
         is BeginGetPasswordOption -> {
           val host = PasskeyPolicy.passwordHost(caller)
           val usePackage = caller.origin == null
           if (!usePackage && host == null) continue
-          store.listMeta()
+          offerSearchPassword = true
+          metas
             .filter {
               // Code-only logins (2FA only) have no password to offer.
               it.hasPassword && (
@@ -135,8 +140,15 @@ class VaultCredentialProviderService : CredentialProviderService() {
         }
       }
     }
+    if (offerSearchPassword && metas.any { it.hasPassword }) {
+      actions += Action(
+        "Search Secret Vault…",
+        entryIntent(CredentialProviderActivity.FLOW_SEARCH_PASSWORD, null),
+        "Pick another saved login",
+      )
+    }
     if (cancellationSignal.isCanceled) return null
-    return BeginGetCredentialResponse(entries)
+    return BeginGetCredentialResponse(entries, actions)
   }
 
   override fun onBeginCreateCredentialRequest(
@@ -181,7 +193,11 @@ class VaultCredentialProviderService : CredentialProviderService() {
       }
       is BeginCreatePasswordCredentialRequest -> {
         if (!store.offerSave()) return none
-        if (caller.origin != null && PasskeyPolicy.passwordHost(caller) == null) return none
+        val host = PasskeyPolicy.passwordHost(caller)
+        if (caller.origin != null && host == null) return none
+        // Same derivation as planCreatePassword: no "save" for a site/app the user said Never to.
+        val pkg = if (caller.origin == null) caller.packageName else null
+        if (store.isSaveExcluded(host, pkg)) return none
         CreateEntry(
           account,
           entryIntent(CredentialProviderActivity.FLOW_CREATE_PASSWORD, null),

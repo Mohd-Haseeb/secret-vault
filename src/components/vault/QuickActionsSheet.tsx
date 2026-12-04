@@ -1,11 +1,11 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import React, { useState } from 'react';
-import { Alert, Linking, Platform } from 'react-native';
+import { Linking, Platform } from 'react-native';
 import { SecretDraft, SecretSummary } from '../../types';
 import { ENTRY_TEMPLATES, resolveEntryKind } from '../../vault/templates';
 import { useVaultActions } from '../../vault/VaultProvider';
 import { isAppPackage } from '../entry/sites';
-import { haptics, ListRow, Section, Sheet } from '../ui';
+import { haptics, ListRow, Section, Sheet, useConfirm } from '../ui';
 import { entrySubtitle } from './EntryRow';
 
 type IconName = React.ComponentProps<typeof Ionicons>['name'];
@@ -16,6 +16,8 @@ type Props = {
   onClose: () => void;
   /** Opens the editor with a loaded draft. */
   onEdit: (draft: SecretDraft) => void;
+  /** Starts multi-select batch mode with this entry selected. */
+  onSelectMultiple?: (id: string) => void;
   /** Wi-Fi entries: opens the entry's QR code ("Share network"). Hidden when omitted. */
   onShowWifiQr?: (id: string) => void;
 };
@@ -32,8 +34,9 @@ export function firstWebsite(entry: Pick<SecretSummary, 'websites'>): string | n
 /** Slightly longer than the Modal's slide-out. */
 const IOS_SHEET_DISMISS_MS = 350;
 
-const QuickActionsSheet: React.FC<Props> = ({ entry, onClose, onEdit, onShowWifiQr }) => {
-  const { copySecret, copyUsername, copyTotpCode, togglePinned, deleteSecret, loadDraftForEditing } = useVaultActions();
+const QuickActionsSheet: React.FC<Props> = ({ entry, onClose, onEdit, onSelectMultiple, onShowWifiQr }) => {
+  const confirm = useConfirm();
+  const { showStatusMessage, copySecret, copyUsername, copyTotpCode, togglePinned, deleteSecret, loadDraftForEditing } = useVaultActions();
 
   // Keep showing the last entry while the sheet slides away.
   const [shown, setShown] = useState<SecretSummary | null>(entry);
@@ -63,19 +66,14 @@ const QuickActionsSheet: React.FC<Props> = ({ entry, onClose, onEdit, onShowWifi
 
   const confirmDelete = () => {
     haptics.warning();
-    Alert.alert(
+    confirm({
       // Short title: Android shows alert titles on one line.
-      'Delete this item?',
-      `“${current.label}” will be removed from this device. You can undo right after.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: () => void deleteSecret(current.id),
-        },
-      ],
-    );
+      title: 'Delete this entry?',
+      message: 'It will be moved to Recently deleted for 30 days.',
+      confirmText: 'Delete',
+      destructive: true,
+      onConfirm: () => void deleteSecret(current.id),
+    });
   };
 
   const rows: React.ReactElement[] = [];
@@ -125,7 +123,9 @@ const QuickActionsSheet: React.FC<Props> = ({ entry, onClose, onEdit, onShowWifi
         chevron={false}
         accessibilityLabel={`Open ${website}`}
         accessibilityHint="Opens the website in your browser"
-        onPress={run(() => Linking.openURL(`https://${website}`).catch(() => undefined))}
+        onPress={run(() => Linking.openURL(`https://${website}`).catch(() =>
+            showStatusMessage({ tone: 'error', text: 'Couldn’t open that website.' }),
+          ))}
       />,
     );
   }
@@ -150,6 +150,18 @@ const QuickActionsSheet: React.FC<Props> = ({ entry, onClose, onEdit, onShowWifi
     >
       <Section>{rows}</Section>
       <Section style={{ marginBottom: 0 }}>
+        {onSelectMultiple ? (
+          <ListRow
+            title="Select multiple"
+            icon="checkmark-circle-outline"
+            chevron={false}
+            onPress={() => {
+              haptics.selection();
+              onClose();
+              onSelectMultiple(current.id);
+            }}
+          />
+        ) : null}
         <ListRow
           title={current.pinned ? 'Unpin' : 'Pin to top'}
           icon={(current.pinned ? 'pin' : 'pin-outline') as IconName}

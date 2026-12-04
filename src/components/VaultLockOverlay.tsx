@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Animated, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { makeStyles, useTheme } from '../theming';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 import { Button } from './ui';
@@ -14,7 +14,8 @@ import { dur, motion, useReducedMotion } from './ui/motion';
  */
 const VaultLockOverlay: React.FC = () => {
   const styles = useStyles();
-  const { unlockVault } = useVaultActions();
+  const { unlockVault, clearStatusMessage } = useVaultActions();
+  const statusMessage = useVaultState((s) => s.statusMessage);
   const isLoading = useVaultState((s) => s.isLoading);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const supportsRuntimeDeviceAuth = useVaultState((s) => s.supportsRuntimeDeviceAuth);
@@ -24,6 +25,21 @@ const VaultLockOverlay: React.FC = () => {
   const fade = useRef(new Animated.Value(1)).current;
   const [fading, setFading] = useState(false);
   const wasCovering = useRef(covering);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  // A failed attempt leaves an error status; a cancel leaves none (cleared on press).
+  const failure = covering && statusMessage?.tone === 'error' ? statusMessage.text : null;
+
+  const onUnlock = () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    clearStatusMessage();
+    void unlockVault().finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
+  };
 
   useEffect(() => {
     if (covering) {
@@ -71,7 +87,9 @@ const VaultLockOverlay: React.FC = () => {
         supportsRuntimeDeviceAuth={supportsRuntimeDeviceAuth}
         fade={fade}
         covering={covering}
-        onUnlock={() => void unlockVault()}
+        onUnlock={onUnlock}
+        busy={busy}
+        failure={failure}
       />
     </Animated.View>
   );
@@ -83,6 +101,8 @@ type BodyProps = {
   fade: Animated.Value;
   covering: boolean;
   onUnlock: () => void;
+  busy: boolean;
+  failure: string | null;
 };
 
 const OverlayBody: React.FC<BodyProps> = ({
@@ -91,6 +111,8 @@ const OverlayBody: React.FC<BodyProps> = ({
   fade,
   covering,
   onUnlock,
+  busy,
+  failure,
 }) => {
   const { colors, textStyles } = useTheme();
   const styles = useStyles();
@@ -99,7 +121,12 @@ const OverlayBody: React.FC<BodyProps> = ({
       {isLoading ? (
         <ActivityIndicator size="large" color={colors.accent} accessibilityLabel="Loading vault" />
       ) : (
-        <View style={styles.content}>
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.content}
+          showsVerticalScrollIndicator={false}
+          bounces={false}
+        >
           <View style={styles.spacer} />
           <Animated.View
             style={[
@@ -120,20 +147,28 @@ const OverlayBody: React.FC<BodyProps> = ({
               : 'Device authentication is not available. Unlock only dismisses the privacy screen.'}
           </Text>
           <View style={styles.spacer} />
+          {/* Polite live region: a failed unlock must be heard and seen. */}
+          <View accessibilityLiveRegion="polite" style={styles.failureBox}>
+            {failure ? (
+              <Text style={[textStyles.footnote, styles.failure, styles.center]}>{failure}</Text>
+            ) : null}
+          </View>
           {/* Bottom, in the thumb zone. */}
           <Button
-            title="Unlock"
+            title={failure ? 'Try again' : 'Unlock'}
+            loading={busy}
+            disabled={busy}
             icon="lock-open-outline"
             size="lg"
             fullWidth
             onPress={onUnlock}
-            accessibilityLabel="Unlock"
+            accessibilityLabel={failure ? 'Try again' : 'Unlock'}
           />
           <View style={styles.footnoteRow}>
             <Ionicons name="phone-portrait-outline" size={14} color={colors.textFaint} />
             <Text style={textStyles.footnote}>Your vault stays on this device.</Text>
           </View>
-        </View>
+        </ScrollView>
       )}
     </>
   );
@@ -149,7 +184,10 @@ const useStyles = makeStyles(({ colors }) => ({
     justifyContent: 'center',
     padding: 24,
   },
-  content: { flex: 1, width: '100%', maxWidth: 360, alignItems: 'center', paddingBottom: 24 },
+  scroll: { flex: 1, width: '100%', maxWidth: 360 },
+  content: { flexGrow: 1, width: '100%', alignItems: 'center', paddingBottom: 24 },
+  failureBox: { alignSelf: 'stretch', minHeight: 20, marginBottom: 12 },
+  failure: { color: colors.error },
   spacer: { flex: 1 },
   ring: {
     width: 96,

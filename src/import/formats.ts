@@ -1,3 +1,4 @@
+import type { EntryField } from '../types';
 import { detectDelimiter, parseCsv } from './csv';
 import { normalizeTotpInput, websitesFromUrls } from './normalize';
 import {
@@ -166,8 +167,80 @@ function parseCsvItems(text: string, source: ImportSource): ParsedImport {
       result.skipped.identity += 1;
       continue;
     }
-    if (rawType.includes('card') || rawType === 'custom' || rawType.includes('ssh') || rawType.includes('passport')) {
+    if (rawType.includes('card') || rawType === 'custom' || rawType.includes('passport')) {
       result.skipped.unsupported += 1;
+      continue;
+    }
+    if (rawType.includes('ssh')) {
+      const sshSecret = get(row, [
+        ...COLUMN_ALIASES.password,
+        'private key',
+        'private_key',
+        'privatekey',
+        'key',
+      ]);
+      if (!sshSecret.trim()) {
+        result.skipped.empty += 1;
+        continue;
+      }
+      kind = 'sshKey';
+      const item = blankItem('sshKey');
+      item.label = get(row, COLUMN_ALIASES.label).trim();
+      item.notes = get(row, COLUMN_ALIASES.notes).replace(/\r\n?/g, '\n');
+      item.folder = get(row, COLUMN_ALIASES.folder).trim();
+      item.tags = splitTags(get(row, COLUMN_ALIASES.tags));
+      item.favorite = isTruthy(get(row, ['favorite', 'fav']));
+      item.urls = url;
+      item.username = get(row, COLUMN_ALIASES.username).trim();
+      item.secret = sshSecret;
+      const publicKey = get(row, ['public key', 'public_key', 'publickey']).trim();
+      const fingerprint = get(row, ['fingerprint']).trim();
+      const passphrase = get(row, ['passphrase']);
+      const fields: EntryField[] = [];
+      if (publicKey) fields.push({ key: 'publicKey', label: 'Public key', value: publicKey });
+      if (fingerprint) fields.push({ key: 'fingerprint', label: 'Fingerprint', value: fingerprint });
+      if (fields.length > 0) item.fields = fields;
+      if (passphrase.trim()) {
+        item.secretFields = [{ key: 'passphrase', label: 'Key passphrase', value: passphrase }];
+      }
+      if (get(row, ['fields']).trim()) result.droppedFields += 1;
+      pushItem(result, item, '', '');
+      continue;
+    }
+    if (rawType.includes('bank')) {
+      const bankSecret = get(row, [
+        ...COLUMN_ALIASES.password,
+        'account number',
+        'account_number',
+        'iban',
+        'account',
+      ]);
+      if (!bankSecret.trim()) {
+        result.skipped.empty += 1;
+        continue;
+      }
+      const item = blankItem('bank');
+      item.label = get(row, COLUMN_ALIASES.label).trim();
+      item.notes = get(row, COLUMN_ALIASES.notes).replace(/\r\n?/g, '\n');
+      item.folder = get(row, COLUMN_ALIASES.folder).trim();
+      item.tags = splitTags(get(row, COLUMN_ALIASES.tags));
+      item.favorite = isTruthy(get(row, ['favorite', 'fav']));
+      item.urls = url;
+      item.secret = bankSecret;
+      const holder = get(row, ['holder', 'account holder', 'account_holder']).trim();
+      const bankName = get(row, ['bank name', 'bank_name', 'bank']).trim();
+      const routing = get(row, ['routing', 'swift', 'bic']).trim();
+      const pin = get(row, ['pin']);
+      const fields: EntryField[] = [];
+      if (holder) fields.push({ key: 'holder', label: 'Account holder', value: holder });
+      if (bankName) fields.push({ key: 'bankName', label: 'Bank name', value: bankName });
+      if (routing) fields.push({ key: 'routing', label: 'Routing / SWIFT / BIC', value: routing });
+      if (fields.length > 0) item.fields = fields;
+      if (pin.trim()) {
+        item.secretFields = [{ key: 'pin', label: 'PIN', value: pin }];
+      }
+      if (get(row, ['fields']).trim()) result.droppedFields += 1;
+      pushItem(result, item, '', '');
       continue;
     }
     if (rawType.includes('note')) kind = 'note';
@@ -207,6 +280,23 @@ type Json = Record<string, unknown>;
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
+}
+
+function customFieldKey(name: string, index: number, used: Set<string>): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const base = slug ? `custom_${slug}` : `custom_${index + 1}`;
+  let key = base;
+  let n = 2;
+  while (used.has(key)) {
+    key = `${base}_${n}`;
+    n += 1;
+  }
+  used.add(key);
+  return key;
 }
 
 function parseBitwardenJson(text: string): ParsedImport {
@@ -249,27 +339,47 @@ function parseBitwardenJson(text: string): ParsedImport {
       result.skipped.identity += 1;
       continue;
     }
-    if (type !== 1 && type !== 2 && type !== 3) {
+    if (type !== 1 && type !== 2 && type !== 3 && type !== 5) {
       result.skipped.unsupported += 1;
       continue;
     }
 
-    // Custom fields: text/boolean ones go to notes; hidden ones can't (metadata isn't secret storage).
+    // Custom fields: visible ones go to fields (and notes for backward compatibility);
+    // hidden ones (type === 1) go to encrypted secretFields (never plaintext notes).
     const fieldLines: string[] = [];
     const secretLines: string[] = [];
+    const customFields: EntryField[] = [];
+    const customSecretFields: EntryField[] = [];
+    const usedFieldKeys = new Set<string>();
+    const usedSecretKeys = new Set<string>();
     if (Array.isArray(entry.fields)) {
       for (const field of entry.fields as Json[]) {
         if (!field || typeof field !== 'object') continue;
-        const name = str(field.name);
+        const name = str(field.name).trim();
         const value = typeof field.value === 'string' ? field.value : '';
         if (!value) continue;
         const line = name ? `${name}: ${value}` : value;
-        if (Number(field.type) === 1) secretLines.push(line);
-        else if (Number(field.type) !== 3) fieldLines.push(line);
+        if (Number(field.type) === 1) {
+          secretLines.push(line);
+          customSecretFields.push({
+            key: customFieldKey(name, customSecretFields.length, usedSecretKeys),
+            label: name || 'Hidden field',
+            value,
+          });
+        } else if (Number(field.type) !== 3) {
+          fieldLines.push(line);
+          customFields.push({
+            key: customFieldKey(name, customFields.length, usedFieldKeys),
+            label: name || 'Custom field',
+            value,
+          });
+        }
       }
     }
 
-    const item = blankItem(type === 1 ? 'login' : type === 2 ? 'note' : 'card');
+    const itemKind: ImportItem['kind'] =
+      type === 1 ? 'login' : type === 2 ? 'note' : type === 3 ? 'card' : 'sshKey';
+    const item = blankItem(itemKind);
     item.label = str(entry.name).trim();
     item.folder = folders.get(str(entry.folderId)) ?? '';
     item.favorite = entry.favorite === true;
@@ -295,7 +405,32 @@ function parseBitwardenJson(text: string): ParsedImport {
       item.notes = [baseNotes, brand && `Card brand: ${brand}`, ...fieldLines]
         .filter(Boolean)
         .join('\n');
-      result.droppedFields += secretLines.length;
+      if (customFields.length > 0) item.fields = customFields;
+      if (customSecretFields.length > 0) item.secretFields = customSecretFields;
+      pushItem(result, item, '', '');
+      continue;
+    }
+
+    if (type === 5) {
+      const ssh = (entry.sshKey && typeof entry.sshKey === 'object' ? entry.sshKey : {}) as Json;
+      item.secret = str(ssh.privateKey).trim();
+      const fields: EntryField[] = [];
+      const publicKey = str(ssh.publicKey).trim();
+      const fingerprint = str(ssh.keyFingerprint || ssh.fingerprint).trim();
+      if (publicKey) fields.push({ key: 'publicKey', label: 'Public key', value: publicKey });
+      if (fingerprint) fields.push({ key: 'fingerprint', label: 'Fingerprint', value: fingerprint });
+      fields.push(...customFields);
+      if (fields.length > 0) item.fields = fields;
+
+      const secretFields: EntryField[] = [];
+      const passphrase = str(ssh.passphrase);
+      if (passphrase.trim()) {
+        secretFields.push({ key: 'passphrase', label: 'Key passphrase', value: passphrase });
+      }
+      secretFields.push(...customSecretFields);
+      if (secretFields.length > 0) item.secretFields = secretFields;
+
+      item.notes = [baseNotes, ...fieldLines].filter(Boolean).join('\n');
       pushItem(result, item, '', '');
       continue;
     }
@@ -312,7 +447,8 @@ function parseBitwardenJson(text: string): ParsedImport {
     item.username = str(login.username).trim();
     item.secret = str(login.password);
     item.notes = [baseNotes, ...fieldLines].filter(Boolean).join('\n');
-    result.droppedFields += secretLines.length;
+    if (customFields.length > 0) item.fields = customFields;
+    if (customSecretFields.length > 0) item.secretFields = customSecretFields;
     pushItem(result, item, str(login.totp), item.username);
   }
   return result;
@@ -363,7 +499,7 @@ export function parseImportText(text: string, source?: ImportSource): ParsedImpo
   if (!text.trim()) throw new ImportError('empty', 'The file is empty.');
   if (looksLikeJson(text)) return parseBitwardenJson(text);
   const detected = source ?? detectImportSource(text);
-  if (!detected) throw new ImportError('unrecognized', "Secret Vault doesn't recognise this file.");
+  if (!detected) throw new ImportError('unrecognized', "Secret Vault doesn’t recognise this file.");
   return parseCsvItems(text, detected);
 }
 

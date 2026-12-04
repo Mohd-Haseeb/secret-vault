@@ -2,6 +2,7 @@
 <resources>
   <!-- Fallback only: the app's own app_name overrides this, so the dev variant shows as "Secret Vault Dev" in the autofill picker. -->
   <string name="app_name">Secret Vault</string>
+  <string name="vault_autofill_save_failed">Could not save the password</string>
   <string name="vault_autofill_password_saved">Password saved to Secret Vault</string>
   <string name="vault_autofill_password_updated">Password updated in Secret Vault</string>
   <style name="VaultAutofill.Translucent" parent="Theme.AppCompat.DayNight.NoActionBar">

@@ -5,7 +5,6 @@ import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
-  Alert,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -13,52 +12,60 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  TextInputProps,
   View,
 } from 'react-native';
-import GeneratorPanel from '../components/app/GeneratorPanel';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { getAppSigningCertHashes, type LaunchableApp } from '../../modules/vault-autofill';
 import StrengthMeter from '../components/app/StrengthMeter';
+import AppPickerSheet from '../components/entry/AppPickerSheet';
+import CustomFieldsEditor from '../components/entry/CustomFieldsEditor';
+import EditorOrganizeSection from '../components/entry/EditorOrganizeSection';
+import EditorTotpSection from '../components/entry/EditorTotpSection';
+import EditorWebsitesSection from '../components/entry/EditorWebsitesSection';
 import {
+  ALL_TEMPLATE_FIELD_KEYS,
+  ALL_TEMPLATE_SECRET_KEYS,
   EditorIssue,
   EditorIssueField,
   findEditorIssues,
+  isCustomOrTemplateField,
+  noAutofill,
   rankUsernames,
   TOTP_ERROR,
   usernameSuggestions,
   WEBSITE_ERROR,
 } from '../components/entry/editorHelpers';
 import KindPicker from '../components/entry/KindPicker';
+import PasswordGeneratorSheet from '../components/entry/PasswordGeneratorSheet';
 import { isAppPackage } from '../components/entry/sites';
-import AppPickerSheet from '../components/entry/AppPickerSheet';
 import TokenChip from '../components/entry/TokenChip';
-import VerifiedBadge from '../components/entry/VerifiedBadge';
-import TotpCodeView from '../components/entry/TotpCodeView';
-import FadeIn from '../components/app/FadeIn';
 import IconButton from '../components/IconButton';
-import { animateNextLayout, isReduceMotionEnabled, motion } from '../components/ui/motion';
 import {
   Button,
   Callout,
   haptics,
-  ListRow,
   Section,
   SegmentedControl,
-  Sheet,
   TextField,
+  useConfirm,
 } from '../components/ui';
+import { animateNextLayout, isReduceMotionEnabled } from '../components/ui/motion';
 import { RootStackParamList } from '../navigation/types';
 import {
+  GeneratorMode,
   getCachedGeneratorOptions,
+  getCachedPassphrasePrefs,
   loadGeneratorOptions,
+  loadPassphrasePrefs,
   saveGeneratorOptions,
+  savePassphrasePrefs,
 } from '../storage/generatorPrefs';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { getAppSigningCertHashes, type LaunchableApp } from '../../modules/vault-autofill';
-import { layout, radii } from '../theme';
+import { layout } from '../theme';
 import { makeStyles, useTheme } from '../theming';
 import { EntryField, EntryKind, PasswordOptions, SecretDraft } from '../types';
-import { ENTRY_TEMPLATES, TemplateFieldSpec } from '../vault/templates';
 import { VaultState } from '../vault/contract';
+import { generatePassphrase, PassphraseOptions } from '../vault/passphrase';
+import { ENTRY_TEMPLATES, TemplateFieldSpec } from '../vault/templates';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 import {
   createEmptyDraft,
@@ -77,11 +84,7 @@ type InputRef = React.ComponentRef<typeof TextInput>;
 /** Room left above a field scrolled into view after a failed save. */
 const SCROLL_MARGIN = 96;
 
-// Opt out of OS / third-party autofill so other managers don't fill our own form.
-const noAutofill: Pick<TextInputProps, 'autoComplete' | 'importantForAutofill'> = {
-  autoComplete: 'off',
-  importantForAutofill: 'no',
-};
+const MONO_FIELD_KEYS = new Set(['publicKey', 'fingerprint', 'routing', 'keyId']);
 
 const keyboardFor = (k?: TemplateFieldSpec['keyboard']) =>
   k === 'number-pad' ? 'number-pad' : k === 'numbers-and-punctuation' ? 'numbers-and-punctuation' : 'default';
@@ -101,11 +104,6 @@ const mergeWebsites = (current: string, typed: string) =>
 const mergeTags = (current: string, typed: string) =>
   normalizeTags(`${current},${typed}`).join(', ');
 
-/**
- * What "unchanged" means for the discard prompt: an existing entry as loaded,
- * or an empty form for a new one, so a new entry prefilled from the generator or
- * a captured login still asks before being thrown away.
- */
 function baselineFor(draft: SecretDraft): SecretDraft {
   return draft.id ? draft : createEmptyDraft(draft.kind);
 }
@@ -113,11 +111,8 @@ function baselineFor(draft: SecretDraft): SecretDraft {
 type EditorIndex = {
   labels: { id: string; normalized: string }[];
   folders: string[];
-  /** Most used first. */
   tagsByUse: string[];
-  /** Usernames already in the vault, most used first (non-secret metadata). */
   usernamesByUse: string[];
-  /** Changes only when a name, folder, tag or username changes. */
   signature: string;
 };
 
@@ -156,11 +151,10 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const styles = useStyles();
   const headerHeight = useHeaderHeight();
   const insets = useSafeAreaInsets();
-  const { saveDraft } = useVaultActions();
-  // Names, folders and tags only: "last viewed" and other metadata updates
-  // don't re-render the form.
+  const { saveDraft, showStatusMessage } = useVaultActions();
   const vaultIndex = useVaultState(selectEditorIndex, sameEditorIndex);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
+  const confirm = useConfirm();
   const lockVersion = useVaultState((s) => s.lockVersion);
   const initialKind = route.params?.kind ?? 'login';
   const [draft, setDraft] = useState<SecretDraft>(
@@ -171,14 +165,14 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const isSavingRef = useRef(false);
   const [showPassword, setShowPassword] = useState(false);
   const [totpManual, setTotpManual] = useState(false);
-  // While the key field is focused, keep it open even once the key parses:
-  // a valid prefix (8+ base32 chars) would otherwise swap the input for the
-  // code preview mid-typing and silently truncate the key.
   const [totpEditing, setTotpEditing] = useState(false);
-  // Generator options are remembered between uses (src/storage/generatorPrefs).
   const [options, setOptions] = useState<PasswordOptions>(getCachedGeneratorOptions);
   const [isGeneratorVisible, setIsGeneratorVisible] = useState(false);
   const [candidate, setCandidate] = useState('');
+  const [genMode, setGenMode] = useState<GeneratorMode>(() => getCachedPassphrasePrefs().mode);
+  const [phraseOptions, setPhraseOptions] = useState<PassphraseOptions>(() => getCachedPassphrasePrefs().passphrase);
+  const makeCandidate = (m: GeneratorMode, pw: PasswordOptions, ph: PassphraseOptions) =>
+    m === 'passphrase' ? generatePassphrase(ph) : generatePassword(pw);
   const [websiteInput, setWebsiteInput] = useState('');
   const [isAppPickerVisible, setIsAppPickerVisible] = useState(false);
   const [websiteError, setWebsiteError] = useState<string | null>(null);
@@ -186,13 +180,10 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const [usernameFocused, setUsernameFocused] = useState(false);
   const isFirstRender = useRef(true);
   const initialDraftRef = useRef(baselineFor(draft));
-  // Serialized once per baseline, not on every keystroke.
   const initialJsonRef = useRef(JSON.stringify(initialDraftRef.current));
   const [isSaved, setIsSaved] = useState(false);
-  // A new, unnamed entry starts in the Name field (read once, on mount).
   const [autoFocusName] = useState(() => !draft.id && !draft.label);
 
-  // Inputs a failed save scrolls to and focuses.
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const labelRef = useRef<InputRef>(null);
   const usernameRef = useRef<InputRef>(null);
@@ -226,24 +217,20 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     setTagInput('');
   }, [draftParam, kindParam]);
 
-  // Confirm before leaving with unsaved edits (back button, gesture, header arrow).
-  // The draft is serialized only when it changes (not on website/tag keystrokes);
-  // the baseline's JSON is cached in a ref.
   const draftChanged = useMemo(() => JSON.stringify(draft) !== initialJsonRef.current, [draft]);
   const isDirty = draftChanged || !!websiteInput.trim() || !!tagInput.trim();
   usePreventRemove(isDirty && !isSaved, ({ data }) => {
     Keyboard.dismiss();
-    Alert.alert(
-      'Discard changes?',
-      isExisting ? 'Your edits to this entry will be lost.' : 'This new entry has not been saved.',
-      [
-        { text: 'Keep editing', style: 'cancel' },
-        { text: 'Discard', style: 'destructive', onPress: () => navigation.dispatch(data.action) },
-      ],
-    );
+    confirm({
+      title: 'Discard changes?',
+      message: isExisting ? 'Your edits to this entry will be lost.' : 'This new entry has not been saved.',
+      cancelText: 'Keep editing',
+      confirmText: 'Discard',
+      destructive: true,
+      onConfirm: () => navigation.dispatch(data.action),
+    });
   });
 
-  // Leave only after the render that lifted the guard.
   useEffect(() => {
     if (isSaved) navigation.goBack();
   }, [isSaved, navigation]);
@@ -253,27 +240,51 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     return () => sub.remove();
   }, []);
 
-  // A generated password must not sit in a sheet above the lock screen.
   useEffect(() => {
     setIsGeneratorVisible(false);
     setCandidate('');
-    // Don't come back from a lock with the password shown in plain text.
     setShowPassword(false);
   }, [lockVersion]);
 
-  // Load the remembered generator options (instant after the first load this session).
+  // SECURITY: on lock, drop everything typed or prefilled from state and route params,
+  // then close the editor once the user unlocks.
+  const [closedByLock, setClosedByLock] = useState(false);
+  const lockSeen = useRef(lockVersion);
+  useEffect(() => {
+    if (lockSeen.current === lockVersion) return;
+    lockSeen.current = lockVersion;
+    const blank = createEmptyDraft(kindParam ?? initialKind);
+    initialDraftRef.current = baselineFor(blank);
+    initialJsonRef.current = JSON.stringify(initialDraftRef.current);
+    setDraft(blank);
+    setWebsiteInput('');
+    setTagInput('');
+    setTotpManual(false);
+    setTotpEditing(false);
+    setClosedByLock(true);
+    navigation.setParams({ draft: undefined, scannedTotp: undefined });
+  }, [lockVersion, kindParam, initialKind, navigation]);
+  useEffect(() => {
+    if (!closedByLock || sessionLocked) return;
+    showStatusMessage({ tone: 'info', text: 'Editing was closed when the vault locked.' });
+    setIsSaved(true);
+  }, [closedByLock, sessionLocked, showStatusMessage]);
+
   useEffect(() => {
     let active = true;
     void loadGeneratorOptions().then((saved) => {
       if (active) setOptions(saved);
+    });
+    void loadPassphrasePrefs().then((saved) => {
+      if (!active) return;
+      setGenMode(saved.mode);
+      setPhraseOptions(saved.passphrase);
     });
     return () => {
       active = false;
     };
   }, []);
 
-  // "Enter key manually" on the 2FA scanner returns with `totpManual: true`:
-  // open the setup-key field directly. Cleared so it is not re-applied.
   const totpManualParam = route.params?.totpManual;
   useEffect(() => {
     if (!totpManualParam) return;
@@ -282,12 +293,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     navigation.setParams({ totpManual: undefined });
   }, [totpManualParam, navigation]);
 
-  // Apply a QR scan result, then clear the param so it is not re-applied.
   useEffect(() => {
     if (!scannedTotp) return;
     setDraft((current) => {
-      // A new entry started from "Add code" (Codes view): name it after the
-      // QR code's issuer and account unless the user already typed something.
       if (current.id) return { ...current, totp: scannedTotp };
       const params = parseTotp(scannedTotp);
       return {
@@ -304,21 +312,24 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   }, [scannedTotp, navigation]);
 
   const template = ENTRY_TEMPLATES[draft.kind] ?? ENTRY_TEMPLATES.secret;
-
-  // Passkeys come from the sign-in sheet: only label, folder, tags and notes are editable.
   const isPasskey = draft.kind === 'passkey';
+  const templateFieldKeys = useMemo(() => new Set(template.fields.map((f) => f.key)), [template]);
+  const templateSecretKeys = useMemo(() => new Set(template.secretFields.map((f) => f.key)), [template]);
 
   const droppedOnKindChange = useMemo(() => {
     if (draft.kind === 'passkey') return false;
-    const keys = new Set([...template.fields, ...template.secretFields].map((f) => f.key));
     return (
-      draft.fields.some((f) => f.value && !keys.has(f.key)) ||
-      draft.secretFields.some((f) => f.value && !keys.has(f.key)) ||
+      draft.fields.some(
+        (f) => f.value && ALL_TEMPLATE_FIELD_KEYS.has(f.key) && !templateFieldKeys.has(f.key),
+      ) ||
+      draft.secretFields.some(
+        (f) => f.value && ALL_TEMPLATE_SECRET_KEYS.has(f.key) && !templateSecretKeys.has(f.key),
+      ) ||
       (!template.showTotp && !!draft.totp) ||
       (!template.showUsername && !!draft.username) ||
       (!template.showWebsites && !!draft.websites)
     );
-  }, [draft, template]);
+  }, [draft, template, templateFieldKeys, templateSecretKeys]);
 
   const totpParams = useMemo(
     () => (draft.totp.trim() ? parseTotp(draft.totp.trim()) : null),
@@ -339,12 +350,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
 
   const ssidMissing = draft.kind === 'wifi' && !getFieldValue(draft.fields, 'ssid').trim();
   const isOpenNetwork = draft.kind === 'wifi' && getFieldValue(draft.fields, 'security') === 'nopass';
-  // A login with a valid 2FA key may skip the password: "code-only", for
-  // accounts whose password is kept somewhere else.
   const passwordOptional = draft.kind === 'login' && !!totpParams;
   const needsPrimary = draft.kind !== 'passkey' && !isOpenNetwork && !passwordOptional;
 
-  // Duplicate names show as soon as they are typed; missing values after a save attempt.
   const labelError = duplicateLabelExists
     ? 'An entry with this name already exists.'
     : hasAttemptedSave && !draft.label.trim()
@@ -369,7 +377,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     typedWebsiteInvalid: typedWebsitesInvalid,
     totpInvalid: template.showTotp && totpInvalid,
   });
-  // A half-typed website doesn't dim Save (its error only shows on a save attempt).
   const canSave = issues.every((issue) => issue.field === 'website');
 
   const websiteList = useMemo(() => normalizeWebsites(draft.websites), [draft.websites]);
@@ -403,7 +410,29 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const changeKind = (kind: EntryKind) => {
     if (kind === draft.kind) return;
     animateNextLayout('expand');
-    setDraft((current) => ({ ...current, kind }));
+    const nextBase = createEmptyDraft(kind);
+    setDraft((current) => {
+      const customFields = current.fields.filter(
+        (f) => f.key.startsWith('custom_') || !ALL_TEMPLATE_FIELD_KEYS.has(f.key),
+      );
+      const customSecretFields = current.secretFields.filter(
+        (f) => f.key.startsWith('custom_secret_') || !ALL_TEMPLATE_SECRET_KEYS.has(f.key),
+      );
+      const seededFields = nextBase.fields.map((spec) => {
+        const existing = current.fields.find((f) => f.key === spec.key);
+        return existing && existing.value ? { ...spec, value: existing.value } : spec;
+      });
+      const seededSecretFields = nextBase.secretFields.map((spec) => {
+        const existing = current.secretFields.find((f) => f.key === spec.key);
+        return existing && existing.value ? { ...spec, value: existing.value } : spec;
+      });
+      return {
+        ...current,
+        kind,
+        fields: [...seededFields, ...customFields],
+        secretFields: [...seededSecretFields, ...customSecretFields],
+      };
+    });
     setShowPassword(false);
   };
 
@@ -411,7 +440,7 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const openGenerator = () => {
     Keyboard.dismiss();
     haptics.light();
-    setCandidate(generatePassword(options));
+    setCandidate(makeCandidate(genMode, options, phraseOptions));
     setIsGeneratorVisible(true);
   };
   const closeGenerator = () => {
@@ -421,7 +450,18 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const changeOptions = (next: PasswordOptions) => {
     void saveGeneratorOptions(next);
     setOptions(next);
-    setCandidate(generatePassword(next));
+    setCandidate(makeCandidate(genMode, next, phraseOptions));
+  };
+  const changePhraseOptions = (next: PassphraseOptions) => {
+    void savePassphrasePrefs({ mode: genMode, passphrase: next });
+    setPhraseOptions(next);
+    setCandidate(makeCandidate(genMode, options, next));
+  };
+  const changeGenMode = (next: GeneratorMode) => {
+    if (next === genMode) return;
+    void savePassphrasePrefs({ mode: next, passphrase: phraseOptions });
+    setGenMode(next);
+    setCandidate(makeCandidate(next, options, phraseOptions));
   };
   const applyCandidate = () => {
     updateDraft('secret', candidate);
@@ -431,12 +471,10 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   };
 
   // ---- Websites ----
-  /** Records the app's current signing certificate so autofill can verify it later (best effort). */
   const rememberAppCert = async (pkg: string) => {
     const certs = await getAppSigningCertHashes(pkg);
     if (certs.length === 0) return;
     setDraft((current) =>
-      // The app may have been removed again while the lookup ran.
       normalizeWebsites(current.websites).includes(pkg)
         ? { ...current, appCerts: { ...current.appCerts, [pkg]: certs } }
         : current,
@@ -459,7 +497,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     haptics.selection();
     animateNextLayout('expand');
     updateDraft('websites', mergeWebsites(draft.websites, websiteInput));
-    // A typed app ID that is installed gets verified too (no-op for domains / unknown apps).
     for (const site of normalizeWebsites(websiteInput)) {
       if (isAppPackage(site) && !draft.appCerts?.[site]) void rememberAppCert(site);
     }
@@ -488,7 +525,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     setTagInput('');
   };
   const changeTagInput = (value: string) => {
-    // A comma finishes a tag, like a chip input.
     if (value.includes(',')) {
       const parts = value.split(',');
       const rest = parts.pop() ?? '';
@@ -527,7 +563,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     }
   };
 
-  /** Scrolls the field into view (below the header) and optionally focuses it. */
   const revealField = (field: EditorIssueField, focus: boolean) => {
     const input = inputFor(field);
     const scroll = scrollRef.current;
@@ -547,13 +582,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     if (focus) input.focus();
   };
 
-  /** A failed save: show the first problem and say it, not just a haptic. */
   const reportIssue = (issue: EditorIssue, wasAttempted: boolean) => {
     haptics.warning();
-    // Focusing the 2FA key would hide its error (validated on blur), so only scroll to it.
     revealField(issue.field, issue.field !== 'totp');
-    // Android reads newly shown errors through their live region; announce
-    // there only when the message was already on screen (no change to read).
     const alreadyShown =
       wasAttempted || (issue.field === 'label' && duplicateLabelExists) || issue.field === 'website';
     if (Platform.OS === 'ios' || alreadyShown) {
@@ -562,11 +593,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   };
 
   const handleSave = async () => {
-    // A ref, not state: two quick taps land before a re-render.
     if (isSavingRef.current) return;
     const wasAttempted = hasAttemptedSave;
     setHasAttemptedSave(true);
-    // Validate the key even if its field still has focus (header Save does not blur it).
     setTotpEditing(false);
 
     if (typedWebsitesInvalid) setWebsiteError(WEBSITE_ERROR);
@@ -575,17 +604,34 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
       return;
     }
 
-    // Keep only what the chosen template defines.
-    const fieldKeys = new Set(template.fields.map((f) => f.key));
-    const secretKeys = new Set(template.secretFields.map((f) => f.key));
     const toSave: SecretDraft = {
       ...draft,
       username: template.showUsername ? draft.username : '',
       websites: template.showWebsites ? mergeWebsites(draft.websites, websiteInput) : '',
       tags: mergeTags(draft.tags, tagInput),
       totp: template.showTotp ? draft.totp.trim() : '',
-      fields: draft.fields.filter((f) => fieldKeys.has(f.key) && f.value.trim()),
-      secretFields: draft.secretFields.filter((f) => secretKeys.has(f.key) && f.value.trim()),
+      fields: draft.fields
+        .filter(
+          (f) =>
+            isCustomOrTemplateField(f.key, templateFieldKeys, ALL_TEMPLATE_FIELD_KEYS) &&
+            f.value.trim().length > 0,
+        )
+        .map((f) =>
+          templateFieldKeys.has(f.key)
+            ? f
+            : { ...f, label: f.label.trim() || 'Custom field', value: f.value.trim() },
+        ),
+      secretFields: draft.secretFields
+        .filter(
+          (f) =>
+            isCustomOrTemplateField(f.key, templateSecretKeys, ALL_TEMPLATE_SECRET_KEYS) &&
+            f.value.trim().length > 0,
+        )
+        .map((f) =>
+          templateSecretKeys.has(f.key)
+            ? f
+            : { ...f, label: f.label.trim() || 'Hidden field', value: f.value.trim() },
+        ),
     };
 
     isSavingRef.current = true;
@@ -602,14 +648,11 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     }
   };
 
-  // Header: title follows the chosen type. Save lives in the bottom bar (thumb zone).
   const saveRef = useRef(handleSave);
   saveRef.current = handleSave;
   const title = isExisting ? 'Edit' : `New ${template.title}`;
   useLayoutEffect(() => {
-    navigation.setOptions({
-      title,
-    });
+    navigation.setOptions({ title });
   }, [navigation, title]);
 
   const renderSpecField = (spec: TemplateFieldSpec, secure: boolean) => {
@@ -649,11 +692,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         value={value}
         onChangeText={update}
         secureToggle={secure}
-        mono={secure}
+        mono={secure || MONO_FIELD_KEYS.has(spec.key)}
         keyboardType={keyboardFor(spec.keyboard)}
-        // Only the cardholder's name is capitalised: network names (SSIDs), key
-        // IDs and the like are case-sensitive.
-        autoCapitalize={spec.key === 'holder' ? 'words' : 'none'}
+        autoCapitalize={spec.key === 'holder' || spec.key === 'bankName' ? 'words' : 'none'}
         autoCorrect={false}
         spellCheck={false}
         accessibilityLabel={spec.label}
@@ -662,7 +703,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     );
   };
 
-  // Name's "next" key moves to the first field below it.
   const nextAfterName: (() => InputRef | null) | null = isPasskey
     ? null
     : template.showUsername
@@ -676,11 +716,14 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
       ref={secretRef}
       label={template.primaryLabel}
       error={secretError}
-      placeholder="Write your note"
+      placeholder={draft.kind === 'sshKey' ? 'Paste private key or recovery codes' : 'Write your note'}
       value={draft.secret}
       onChangeText={(value) => updateDraft('secret', value)}
       multiline
-      autoCapitalize="sentences"
+      mono={draft.kind === 'sshKey'}
+      autoCapitalize={draft.kind === 'note' ? 'sentences' : 'none'}
+      autoCorrect={false}
+      spellCheck={false}
       accessibilityLabel={template.primaryLabel}
       {...noAutofill}
     />
@@ -701,7 +744,6 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         value={draft.secret}
         onChangeText={(value) => updateDraft('secret', value)}
         secureTextEntry={!showPassword}
-        // Android drops custom fonts on masked inputs; mono only when visible.
         mono={showPassword}
         autoCapitalize="none"
         autoCorrect={false}
@@ -732,96 +774,9 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     </View>
   );
 
-  const renderTotpSection = () => {
-    if (!template.showTotp) return null;
-    if (totpParams && !totpEditing) {
-      return (
-        <Section
-          title="Two-factor authentication"
-          footer="Codes are generated on this device, even offline."
-        >
-          <View style={styles.totpPreview}>
-            <Text style={styles.totpIssuer} numberOfLines={1}>
-              {totpParams.issuer || 'Authenticator code'}
-              {totpParams.account ? (
-                <Text style={styles.totpAccount}> · {totpParams.account}</Text>
-              ) : null}
-            </Text>
-            <TotpCodeView params={totpParams} compact />
-          </View>
-          <ListRow
-            icon="trash-outline"
-            title="Remove 2FA"
-            destructive
-            chevron={false}
-            onPress={removeTotp}
-            accessibilityLabel="Remove 2FA"
-          />
-        </Section>
-      );
-    }
-    if (totpManual || draft.totp) {
-      return (
-        <Section title="Two-factor authentication" plain>
-          <TextField
-            ref={totpRef}
-            label="Setup key"
-            error={totpError}
-            helper="Paste the key or otpauth:// link from the site’s 2FA setup page (often under “Can’t scan?”)."
-            placeholder="e.g. JBSW Y3DP EHPK 3PXP"
-            value={draft.totp}
-            onChangeText={(value) => updateDraft('totp', value)}
-            onFocus={() => setTotpEditing(true)}
-            onBlur={() => setTotpEditing(false)}
-            onSubmitEditing={() => setTotpEditing(false)}
-            autoFocus={totpManual && !draft.totp}
-            mono
-            autoCapitalize="none"
-            autoCorrect={false}
-            spellCheck={false}
-            returnKeyType="done"
-            accessibilityLabel="2FA setup key"
-            {...noAutofill}
-          />
-          <Button
-            title="Cancel"
-            variant="tertiary"
-            onPress={removeTotp}
-            accessibilityLabel="Cancel adding 2FA"
-            style={styles.cancelTotp}
-          />
-        </Section>
-      );
-    }
-    return (
-      <Section
-        title="Two-factor authentication"
-        footer="Keep the 2FA code next to the password so signing in is one step."
-      >
-        <ListRow
-          icon="qr-code-outline"
-          title="Scan QR code"
-          onPress={() => navigation.navigate('TotpScan')}
-          accessibilityLabel="Scan QR code"
-        />
-        <ListRow
-          icon="keypad-outline"
-          title="Enter setup key"
-          onPress={() => {
-            animateNextLayout('expand');
-            setTotpManual(true);
-          }}
-          accessibilityLabel="Enter setup key"
-        />
-      </Section>
-    );
-  };
-
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      // Android draws edge-to-edge, so the window no longer resizes for the
-      // keyboard: pad on both platforms or the lower fields end up behind it.
       behavior="padding"
       keyboardVerticalOffset={headerHeight}
     >
@@ -926,162 +881,61 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         </Section>
 
         {template.showWebsites ? (
-          <Section title="Websites & apps">
-            {websiteList.map((site) => {
-              const app = isAppPackage(site);
-              return (
-                <ListRow
-                  key={site}
-                  icon={app ? 'phone-portrait-outline' : 'globe-outline'}
-                  iconColor={colors.info}
-                  title={site}
-                  subtitle={app ? 'Android app' : undefined}
-                  trailing={
-                    <View style={styles.siteTrailing}>
-                      {app && draft.appCerts?.[site] ? <VerifiedBadge /> : null}
-                      <IconButton
-                        name="close-circle-outline"
-                        label={`Remove ${site}`}
-                        color={colors.textMuted}
-                        onPress={() => removeWebsite(site)}
-                      />
-                    </View>
-                  }
-                />
-              );
-            })}
-            <View key="add-website" style={styles.inlineField}>
-              <TextField
-                ref={websiteRef}
-                placeholder="Add website or app"
-                error={websiteError}
-                helper="Used for autofill, e.g. github.com or com.instagram.android"
-                value={websiteInput}
-                onChangeText={(value) => {
-                  setWebsiteInput(value);
-                  if (websiteError) setWebsiteError(null);
-                }}
-                onSubmitEditing={addWebsite}
-                submitBehavior="submit"
-                returnKeyType="done"
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                accessibilityLabel="Add website or app"
-                trailing={
-                  <IconButton
-                    name="add-circle"
-                    label="Add website"
-                    color={websiteInput.trim() ? colors.accent : colors.textFaint}
-                    onPress={addWebsite}
-                    disabled={!websiteInput.trim()}
-                  />
-                }
-                {...noAutofill}
-              />
-              {Platform.OS === 'android' ? (
-                <View style={styles.chooseApp}>
-                  <Button
-                    title="Choose an app"
-                    icon="apps-outline"
-                    variant="secondary"
-                    onPress={() => {
-                      Keyboard.dismiss();
-                      setIsAppPickerVisible(true);
-                    }}
-                    fullWidth
-                    accessibilityLabel="Choose an app"
-                  />
-                </View>
-              ) : null}
-            </View>
-          </Section>
+          <EditorWebsitesSection
+            websiteRef={websiteRef}
+            websiteList={websiteList}
+            appCerts={draft.appCerts}
+            websiteInput={websiteInput}
+            websiteError={websiteError}
+            onChangeWebsiteInput={(value) => {
+              setWebsiteInput(value);
+              if (websiteError) setWebsiteError(null);
+            }}
+            onAddWebsite={addWebsite}
+            onRemoveWebsite={removeWebsite}
+            onOpenAppPicker={() => setIsAppPickerVisible(true)}
+          />
         ) : null}
 
-        {renderTotpSection()}
+        {template.showTotp ? (
+          <EditorTotpSection
+            totpRef={totpRef}
+            totpValue={draft.totp}
+            totpParams={totpParams}
+            totpError={totpError}
+            totpManual={totpManual}
+            totpEditing={totpEditing}
+            onChangeTotp={(value) => updateDraft('totp', value)}
+            onSetTotpEditing={setTotpEditing}
+            onRemoveTotp={removeTotp}
+            onScanQr={() => navigation.navigate('TotpScan')}
+            onStartManual={() => setTotpManual(true)}
+          />
+        ) : null}
 
-        <Section title="Organize" plain>
-          <View style={styles.fields}>
-            <View style={styles.tokenField}>
-              <TextField
-                label="Folder"
-                placeholder="None"
-                value={draft.collection}
-                onChangeText={(value) => updateDraft('collection', value)}
-                accessibilityLabel="Folder"
-                {...noAutofill}
-              />
-              {folderSuggestions.length > 0 ? (
-                <View style={styles.chipRow}>
-                  {folderSuggestions.map((folder) => (
-                    <TokenChip
-                      key={folder}
-                      variant="suggestion"
-                      label={folder}
-                      accessibilityLabel={`Use folder ${folder}`}
-                      onPress={() => {
-                        haptics.selection();
-                        updateDraft('collection', folder);
-                      }}
-                    />
-                  ))}
-                </View>
-              ) : null}
-            </View>
+        {!isPasskey ? (
+          <CustomFieldsEditor
+            fields={draft.fields}
+            secretFields={draft.secretFields}
+            templateFieldKeys={templateFieldKeys}
+            templateSecretKeys={templateSecretKeys}
+            onChangeFields={(fields) => setDraft((current) => ({ ...current, fields }))}
+            onChangeSecretFields={(secretFields) => setDraft((current) => ({ ...current, secretFields }))}
+            lockVersion={lockVersion}
+          />
+        ) : null}
 
-            <View style={styles.tokenField}>
-              <TextField
-                label="Tags"
-                placeholder={tagList.length ? 'Add another tag' : 'Add a tag, e.g. work'}
-                helper="Press Enter or type a comma to add a tag."
-                value={tagInput}
-                onChangeText={changeTagInput}
-                onSubmitEditing={() => addTags(tagInput)}
-                submitBehavior="submit"
-                returnKeyType="done"
-                autoCapitalize="none"
-                autoCorrect={false}
-                accessibilityLabel="Tags"
-                trailing={
-                  <IconButton
-                    name="add-circle"
-                    label="Add tag"
-                    color={tagInput.trim() ? colors.accent : colors.textFaint}
-                    onPress={() => addTags(tagInput)}
-                    disabled={!tagInput.trim()}
-                  />
-                }
-                {...noAutofill}
-              />
-              {tagList.length > 0 ? (
-                <View style={styles.chipRow}>
-                  {tagList.map((tag) => (
-                    <TokenChip
-                      key={tag}
-                      variant="token"
-                      label={`#${tag}`}
-                      accessibilityLabel={`Remove tag ${tag}`}
-                      onPress={() => removeTag(tag)}
-                    />
-                  ))}
-                </View>
-              ) : null}
-              {tagSuggestions.length > 0 ? (
-                <View style={styles.chipRow}>
-                  {tagSuggestions.map((tag) => (
-                    <TokenChip
-                      key={tag}
-                      variant="suggestion"
-                      label={tag}
-                      accessibilityLabel={`Add tag ${tag}`}
-                      onPress={() => addTags(tag)}
-                    />
-                  ))}
-                </View>
-              ) : null}
-            </View>
-          </View>
-        </Section>
+        <EditorOrganizeSection
+          collection={draft.collection}
+          onChangeCollection={(value) => updateDraft('collection', value)}
+          folderSuggestions={folderSuggestions}
+          tagInput={tagInput}
+          tagList={tagList}
+          tagSuggestions={tagSuggestions}
+          onChangeTagInput={changeTagInput}
+          onAddTags={addTags}
+          onRemoveTag={removeTag}
+        />
 
         <Section title="Notes" plain>
           <TextField
@@ -1089,13 +943,13 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
             value={draft.notes}
             onChangeText={(value) => updateDraft('notes', value)}
             multiline
+            autoCorrect={false}
             accessibilityLabel="Notes"
             {...noAutofill}
           />
         </Section>
       </ScrollView>
 
-      {/* Bottom action bar: rides above the keyboard (KeyboardAvoidingView padding). */}
       <View style={[styles.saveBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
         <Button
           title={isSaving ? 'Saving…' : 'Save'}
@@ -1115,40 +969,19 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         onPick={pickApp}
       />
 
-      <Sheet
+      <PasswordGeneratorSheet
         visible={isGeneratorVisible && !sessionLocked}
         onClose={closeGenerator}
-        title="Generate password"
-        footer={
-          <Button
-            title="Use password"
-            icon="checkmark"
-            onPress={applyCandidate}
-            fullWidth
-            size="lg"
-          />
-        }
-      >
-        <View style={styles.candidateBox}>
-          <FadeIn key={candidate} style={styles.candidateFade} duration={motion.duration.short}>
-            <Text style={styles.candidate} selectable accessibilityLabel={`Generated password ${candidate}`}>
-              {candidate}
-            </Text>
-          </FadeIn>
-          <IconButton
-            name="refresh"
-            label="Generate another"
-            onPress={() => {
-              haptics.light();
-              setCandidate(generatePassword(options));
-            }}
-          />
-        </View>
-        <View style={styles.sheetStrength}>
-          <StrengthMeter password={candidate} />
-        </View>
-        <GeneratorPanel options={options} onChange={changeOptions} />
-      </Sheet>
+        genMode={genMode}
+        onChangeGenMode={changeGenMode}
+        candidate={candidate}
+        onRegenerate={() => setCandidate(makeCandidate(genMode, options, phraseOptions))}
+        options={options}
+        onChangeOptions={changeOptions}
+        phraseOptions={phraseOptions}
+        onChangePhraseOptions={changePhraseOptions}
+        onApply={applyCandidate}
+      />
     </KeyboardAvoidingView>
   );
 };
@@ -1181,28 +1014,6 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
   fieldLabel: { ...textStyles.footnote, fontWeight: '600', color: colors.textSoft, paddingHorizontal: 4 },
   optionField: { gap: 6 },
   primaryBlock: { gap: 10 },
-  inlineField: { padding: 12 },
-  chooseApp: { marginTop: 8 },
-  siteTrailing: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   tokenField: { gap: 10 },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  totpPreview: { paddingHorizontal: layout.gutter, paddingVertical: 14, gap: 6 },
-  totpIssuer: { ...textStyles.body, fontWeight: '600' },
-  totpAccount: { ...textStyles.subhead },
-  cancelTotp: { alignSelf: 'flex-start', marginTop: 8, paddingHorizontal: 4 },
-  candidateBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minHeight: 64,
-    paddingLeft: 16,
-    paddingRight: 4,
-    borderRadius: radii.md,
-    backgroundColor: colors.codeBg,
-    borderWidth: 1,
-    borderColor: colors.codeBorder,
-  },
-  candidateFade: { flex: 1 },
-  candidate: { ...textStyles.mono, flex: 1, paddingVertical: 12 },
-  sheetStrength: { marginTop: 12, marginBottom: 16 },
 }));

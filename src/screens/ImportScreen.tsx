@@ -17,6 +17,19 @@ type Props = NativeStackScreenProps<RootStackParamList, 'Import'>;
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/** "Imported 3 entries (2 logins, 1 note). 1 already in the vault." Zero clauses are left out. */
+export function importCompleteBody(r: ImportSummary): string {
+  const kinds = [
+    r.logins > 0 ? plural(r.logins, 'login', 'logins') : null,
+    r.notes > 0 ? plural(r.notes, 'note', 'notes') : null,
+    r.cards > 0 ? plural(r.cards, 'card', 'cards') : null,
+  ].filter(Boolean);
+  const parts = [`Imported ${plural(r.imported, 'entry', 'entries')}${kinds.length ? ` (${kinds.join(', ')})` : ''}.`];
+  if (r.duplicates > 0) parts.push(`${r.duplicates} already in the vault.`);
+  if (r.skippedTotal > 0) parts.push(`${r.skippedTotal} skipped.`);
+  return parts.join(' ');
+}
+
 const ImportScreen: React.FC<Props> = ({ navigation }) => {
   const styles = useStyles();
   const { previewImport, commitImport, discardImportPreview, noteLeavingApp } = useVaultActions();
@@ -28,6 +41,8 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState<null | 'reading' | 'importing'>(null);
   const [result, setResult] = useState<ImportSummary | null>(null);
+  /** The source row being re-read (shows progress on that row). */
+  const [readingSource, setReadingSource] = useState<ImportSource | null>(null);
 
   // Plaintext lives in the provider, not here; this drops it and the picked file's cache copy.
   const reset = useCallback(() => {
@@ -76,7 +91,11 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
       // Let the spinner paint before the (synchronous) parse of a big file.
       await new Promise((resolve) => setTimeout(resolve, 0));
       const next = await previewImport(uri, source);
-      if (gen !== generation.current) return;
+      if (gen !== generation.current) {
+        // Lock, cancel or blur mid-read: the provider may have stored the parsed file; drop it.
+        void discardImportPreview();
+        return;
+      }
       if (next) {
         setPreview(next);
         setChoosing(next.source === null);
@@ -88,6 +107,7 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
       }
     } finally {
       setBusy(null);
+      setReadingSource(null);
     }
   };
 
@@ -145,11 +165,7 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
             <Callout
               tone="success"
               title="Import complete"
-              body={
-                `Imported ${plural(result.imported, 'item', 'items')} (${plural(result.logins, 'login', 'logins')}, ` +
-                `${plural(result.notes, 'note', 'notes')}, ${plural(result.cards, 'card', 'cards')}). ` +
-                `${result.duplicates} already in the vault, ${result.skippedTotal} skipped.`
-              }
+              body={importCompleteBody(result)}
               style={styles.gap}
             />
             <Callout
@@ -195,7 +211,7 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
                 body="Secret Vault couldn’t tell. Choose the app the file came from."
                 style={styles.gap}
               />
-            ) : (
+            ) : busy === 'reading' ? null : (
               <Section title="Ready to import">
                 <ListRow title="Detected" value={importSourceName(preview.source)} />
                 <ListRow title="Logins" value={String(preview.logins)} />
@@ -207,15 +223,20 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
                 ))}
               </Section>
             )}
-            {preview.source !== null && preview.droppedFields > 0 ? (
+            {busy === 'reading' ? (
+              <Text style={styles.muted} accessibilityLiveRegion="polite">
+                Reading the file…
+              </Text>
+            ) : null}
+            {preview.source !== null && busy !== 'reading' && preview.droppedFields > 0 ? (
               <Callout
                 tone="info"
                 title="Some fields can’t be imported"
-                body={`${plural(preview.droppedFields, 'item has', 'items have')} custom fields that Secret Vault leaves out.`}
+                body={`${plural(preview.droppedFields, 'entry has', 'entries have')} custom fields that Secret Vault leaves out.`}
                 style={styles.gap}
               />
             ) : null}
-            {preview.source !== null && preview.invalidTotp > 0 ? (
+            {preview.source !== null && busy !== 'reading' && preview.invalidTotp > 0 ? (
               <Callout
                 tone="info"
                 title="Some 2FA codes skipped"
@@ -232,10 +253,11 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
                       key={item.source}
                       title={item.name}
                       onPress={() => {
-                        setChoosing(false);
+                        setReadingSource(item.source);
                         void read(file.uri, item.source);
                       }}
                       disabled={busy !== null}
+                      loading={readingSource === item.source}
                     />
                   ))}
                 </Section>
@@ -248,7 +270,7 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
                     title={
                       busy === 'importing'
                         ? 'Importing…'
-                        : `Import ${plural(preview.importable, 'item', 'items')}`
+                        : `Import ${plural(preview.importable, 'entry', 'entries')}`
                     }
                     icon="download-outline"
                     onPress={() => void doImport()}

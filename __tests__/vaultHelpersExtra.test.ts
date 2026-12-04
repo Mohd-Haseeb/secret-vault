@@ -109,7 +109,7 @@ describe('computePasswordHealth', () => {
       mk('card', { kind: 'card' }),
     ];
     const values = new Map([
-      ['weak', 'abc'],
+      ['weak', 'qz7k'],
       ['r1', strong + 'x'],
       ['r2', strong + 'x'],
       ['old', strong + 'y'],

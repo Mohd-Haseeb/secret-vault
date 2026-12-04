@@ -155,6 +155,17 @@ export class AutoBackupController {
         this.hasKey = !!this.stored.folderUri;
       }
     }
+    if (this.stored.folderUri?.startsWith('ios-bookmark://') && !this.stored.folderLabel) {
+      try {
+        const refreshed = await loadBackup().refreshIosBackupFolderLabel(this.stored.folderUri);
+        if (refreshed) {
+          this.stored.folderLabel = refreshed;
+          void this.persist();
+        }
+      } catch {
+        // Ignore label refresh errors on init.
+      }
+    }
     this.ready = true;
     this.emit();
     this.maybeSchedule(true);
@@ -319,7 +330,7 @@ export class AutoBackupController {
       } catch (e) {
         // Transient Keystore trouble: the key may well be there, so don't ask for setup.
         console.warn('Could not read the backup key', e);
-        throw new Error("couldn't read the backup key, try again");
+        throw new Error('couldn’t read the backup key, try again');
       }
       if (!record) {
         this.hasKey = false;
@@ -335,7 +346,7 @@ export class AutoBackupController {
       const read = await this.deps.readEntries();
       if (!read.ok) {
         const n = read.unreadable;
-        throw new Error(`${n} ${n === 1 ? 'entry' : 'entries'} couldn't be read`);
+        throw new Error(`${n} ${n === 1 ? 'entry' : 'entries'} couldn’t be read`);
       }
       if (read.entries.length === 0) {
         // An empty backup would only push real ones out of the rotation.
@@ -361,16 +372,16 @@ export class AutoBackupController {
           written = { uri: await backup.writeAutoBackupFile(folder, name, text), name };
         } catch (e) {
           console.warn('Failed to write the automatic backup', e);
-          throw new Error("couldn't save the backup file");
+          throw new Error('couldn’t save the backup file');
         }
       }
     } catch (e) {
       error =
         e instanceof FolderError
-          ? "can't reach the backup folder"
+          ? 'can’t reach the backup folder'
           : e instanceof Error && e.message
             ? e.message
-            : "couldn't create the backup";
+            : 'couldn’t create the backup';
     }
 
     this.stored.lastAttemptAt = attemptedAt.toISOString();

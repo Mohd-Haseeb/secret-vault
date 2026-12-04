@@ -2,7 +2,16 @@
  * Entry templates. Older entries have no `kind`: treat them as 'login' when they
  * have a username or websites, else 'secret' (see `resolveEntryKind`).
  */
-export type EntryKind = 'login' | 'card' | 'wifi' | 'apiKey' | 'note' | 'secret' | 'passkey';
+export type EntryKind =
+  | 'login'
+  | 'card'
+  | 'wifi'
+  | 'apiKey'
+  | 'sshKey'
+  | 'bank'
+  | 'note'
+  | 'secret'
+  | 'passkey';
 
 /**
  * A named template field. Non-secret fields (card holder, expiry, Wi-Fi SSID…)
@@ -62,6 +71,16 @@ export type SecretSummary = {
   lastViewedAt?: string;
   lastCopiedAt?: string;
   lastAutofilledAt?: string;
+  /**
+   * Created by a one-tap autofill save and not opened or edited since: the list shows a
+   * "New" marker. Not secret; optional and additive (not part of backups).
+   */
+  needsReview?: boolean;
+  /**
+   * Soft-deleted timestamp (ISO). Present only while the entry is in Recently Deleted
+   * (Trash); omitted on active entries. Purged permanently after 30 days.
+   */
+  deletedAt?: string;
 };
 
 export type SecretDraft = {
@@ -121,12 +140,18 @@ export type PasswordHealthReport = {
   /** Entries considered (those with a primary secret that is a password: logins, wifi, secrets). */
   checkedCount: number;
   weak: { id: string; score: PasswordStrength['score'] }[];
+  /** Passwords found in the bundled list of common leaked passwords (offline check, not a live breach lookup). */
+  common: string[];
   /** Groups of entry ids sharing the same password (each group has 2+ ids). */
   reused: string[][];
   /** Password unchanged for more than a year. */
   old: { id: string; changedAt: string }[];
   /** Logins with websites but no 2FA secret stored (informational). */
   withoutTotp: string[];
+  /** Payment cards that are expired or expiring within 60 days. */
+  expiringCards?: { id: string; expiry: string; expired: boolean }[];
+  /** API keys whose secret has not been rotated for over a year. */
+  oldApiKeys?: { id: string; changedAt: string }[];
   /** 0–100 overall score for display. */
   score: number;
   /**
@@ -183,7 +208,7 @@ export type AutoBackupStatus = {
   folderLabel: string | null;
   lastSuccessAt: string | null;
   lastAttemptAt: string | null;
-  /** Short reason the last attempt failed ("can't reach the backup folder"), else null. */
+  /** Short reason the last attempt failed ("can’t reach the backup folder"), else null. */
   lastError: string | null;
   /** Something changed since the last successful backup. */
   dirty: boolean;
@@ -197,6 +222,8 @@ export type StatusTone = 'error' | 'success' | 'info';
 export type StatusMessage = {
   tone: StatusTone;
   text: string;
+  /** When set, the toast offers "View" and opens this entry's detail. */
+  entryId?: string;
 };
 
 /** Live state of the OS autofill integration, as seen by the app. */
@@ -236,6 +263,13 @@ export type PendingSave = {
   displayName: string;
   /** Epoch ms. */
   createdAt: number;
+  /**
+   * Credential id the native store already saved this login to (one-tap save whose
+   * copy into the vault failed). Resolving the pending save reconciles that native copy.
+   */
+  targetId?: string;
+  /** Signer certs captured with an app login (package -> SHA-256 base64url); carried into the entry. */
+  appCerts?: Record<string, string[]>;
 };
 
 export type PasswordOptions = {

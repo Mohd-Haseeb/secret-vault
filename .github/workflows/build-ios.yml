@@ -51,7 +51,8 @@ jobs:
   build-ipa:
     name: Build iOS IPA (.ipa)
     runs-on: macos-26
-    timeout-minutes: 60
+    # A cold React Native release archive (no caches) can take 40+ minutes.
+    timeout-minutes: 90
 
     steps:
       - name: 🏗 Checkout code
@@ -214,20 +215,27 @@ jobs:
           echo "ExportOptions.plist generated:"
           cat ios/build/ExportOptions.plist
 
-      - name: 🧩 Assign per-target provisioning profiles (AutoFill extension)
-        if: steps.sign-setup.outputs.has_signing == 'true' && github.event.inputs.ios_autofill == 'true' && steps.sign-setup.outputs.ext_profile_name != ''
+      - name: 🧩 Assign per-target provisioning profiles
+        if: steps.sign-setup.outputs.has_signing == 'true'
+        env:
+          APP_PROFILE: ${{ steps.sign-setup.outputs.profile_name }}
+          EXT_PROFILE: ${{ github.event.inputs.ios_autofill == 'true' && steps.sign-setup.outputs.ext_profile_name || '' }}
         run: |
-          # A single PROVISIONING_PROFILE_SPECIFIER on the xcodebuild command line would
-          # apply to every target, so write the profile names into the project instead.
+          # A PROVISIONING_PROFILE_SPECIFIER on the xcodebuild command line applies to every
+          # target, including Pods resource bundles ("does not support provisioning profiles"),
+          # so write each profile into its own target in the project instead.
           PBX=$(find ios -maxdepth 2 -name project.pbxproj ! -path "*Pods*" | head -n 1)
-          APP_PROFILE='${{ steps.sign-setup.outputs.profile_name }}'
-          EXT_PROFILE='${{ steps.sign-setup.outputs.ext_profile_name }}'
-          APP_PROFILE="$APP_PROFILE" EXT_PROFILE="$EXT_PROFILE" BUNDLE_ID="$BUNDLE_ID" perl -0pi -e '
+          perl -0pi -e '
             my ($a, $e, $b) = ($ENV{APP_PROFILE}, $ENV{EXT_PROFILE}, quotemeta($ENV{BUNDLE_ID}));
-            s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = $b\.autofill;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID}.autofill;\n$1PROVISIONING_PROFILE_SPECIFIER = "$e";/mg;
-            s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = $b;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID};\n$1PROVISIONING_PROFILE_SPECIFIER = "$a";/mg;
+            if ($e ne "") {
+              s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = "?$b\.autofill"?;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID}.autofill;\n$1PROVISIONING_PROFILE_SPECIFIER = "$e";/mg;
+            }
+            s/^(\s*)PRODUCT_BUNDLE_IDENTIFIER = "?$b"?;/$1PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID};\n$1PROVISIONING_PROFILE_SPECIFIER = "$a";/mg;
           ' "$PBX"
-          grep -n "PROVISIONING_PROFILE_SPECIFIER" "$PBX"
+          grep -n "PROVISIONING_PROFILE_SPECIFIER" "$PBX" || {
+            echo "❌ Could not find PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID in $PBX"
+            exit 1
+          }
 
       - name: 🔨 Build Xcode Archive (Signed)
         if: steps.sign-setup.outputs.has_signing == 'true'
@@ -236,11 +244,7 @@ jobs:
           WORKSPACE="${{ steps.detect.outputs.workspace }}"
           SCHEME="${{ steps.detect.outputs.scheme }}"
           mkdir -p ios/build
-          # With the AutoFill extension each target has its own profile (set in the project).
-          SPECIFIER_ARG="PROVISIONING_PROFILE_SPECIFIER=${{ steps.sign-setup.outputs.profile_name }}"
-          if [ "${{ github.event.inputs.ios_autofill }}" = "true" ] && [ -n "${{ steps.sign-setup.outputs.ext_profile_name }}" ]; then
-            SPECIFIER_ARG="CODE_SIGN_STYLE=Manual"
-          fi
+          # Profiles are set per target in the project (previous step), never globally here.
 
           echo "Archiving iOS app with signing: $WORKSPACE (scheme: $SCHEME)..."
           set -o pipefail
@@ -252,7 +256,6 @@ jobs:
             -archivePath ios/build/SecretVault.xcarchive \
             DEVELOPMENT_TEAM="${{ steps.sign-setup.outputs.team_id }}" \
             CODE_SIGN_STYLE="Manual" \
-            "$SPECIFIER_ARG" \
             CODE_SIGN_IDENTITY="${{ github.event.inputs.export_method == 'development' && 'Apple Development' || 'Apple Distribution' }}" \
             ENABLE_USER_SCRIPT_SANDBOXING=NO \
             2>&1 | tee ios/build/xcodebuild.log

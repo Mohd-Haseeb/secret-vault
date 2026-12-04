@@ -33,6 +33,7 @@ export function buildBackupPayload(
         lastViewedAt: _v,
         lastCopiedAt: _c,
         lastAutofilledAt: _a,
+        deletedAt: _d,
         ...summary
       } = entry.summary;
       return { ...entry, summary };
@@ -94,6 +95,7 @@ function sanitizeEntry(raw: unknown): BackupEntry | null {
     hasTotp: typeof s.hasTotp === 'boolean' ? s.hasTotp : undefined,
     // Code-only only makes sense with a 2FA key; anything else is dropped.
     codeOnly: s.codeOnly === true && s.hasTotp === true ? true : undefined,
+    deletedAt: undefined,
   } as unknown as SecretSummary;
 
   const secretFields = Array.isArray(raw.secretFields)

@@ -16,13 +16,15 @@ const DESCRIPTIONS: Record<EntryKind, string> = {
   card: 'Payment card details',
   wifi: 'Network name and password',
   apiKey: 'Token or API credential',
+  sshKey: 'SSH private key, public key or recovery codes',
+  bank: 'IBAN, account and routing numbers, PIN',
   note: 'Private text',
   secret: 'Any single secret value',
 };
 
 /** Bottom sheet listing entry templates. */
 const NewEntryMenu: React.FC<Props> = ({ visible, onClose, onPick }) => (
-  <Sheet visible={visible} onClose={onClose} title="New item">
+  <Sheet visible={visible} onClose={onClose} title="New entry">
     <Section style={{ marginBottom: 0 }}>
       {ENTRY_KIND_ORDER.map((kind) => {
         const t = ENTRY_TEMPLATES[kind];

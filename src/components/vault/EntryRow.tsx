@@ -7,6 +7,7 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { radii, tile } from '../../theme';
@@ -28,6 +29,9 @@ export type EntryRowProps = {
   onOpen: (id: string) => void;
   onCopy: (id: string) => void;
   onLongPress: (id: string) => void;
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (id: string) => void;
   /**
    * grouped: one M3 segmented tile in a group (phone list); `isFirst`/`isLast`
    * give the group its large outer corners, like `Section`.
@@ -74,6 +78,9 @@ const EntryRow: React.FC<EntryRowProps> = ({
   onOpen,
   onCopy,
   onLongPress,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
   variant = 'grouped',
   isFirst = true,
   isLast = true,
@@ -86,6 +93,9 @@ const EntryRow: React.FC<EntryRowProps> = ({
   // Stable actions object: reading it doesn't re-render the row on vault changes.
   const { copyUsername, copyTotpCode } = useVaultActions();
   const { scale, pressed, handlers } = usePressFeedback(motion.press.row);
+  // At large text the badges would squeeze the title away: they move to the subtitle line.
+  const { fontScale } = useWindowDimensions();
+  const badgesBelow = fontScale > 1.2;
   const onAccessibilityAction = (e: AccessibilityActionEvent) => {
     const copiedOk = (ok: boolean) => {
       if (ok) haptics.success();
@@ -108,29 +118,59 @@ const EntryRow: React.FC<EntryRowProps> = ({
   const a11y = [
     entry.label,
     subtitle,
+    selectionMode ? (selected ? 'selected' : 'not selected') : null,
+    entry.needsReview ? 'new, saved from autofill' : null,
     entry.pinned ? 'pinned' : null,
     entry.hasTotp ? 'has 2FA code' : null,
   ]
     .filter(Boolean)
     .join(', ');
 
+  const handlePress = () => {
+    if (selectionMode) {
+      haptics.selection();
+      (onToggleSelect ?? onOpen)(entry.id);
+      return;
+    }
+    onOpen(entry.id);
+  };
+
+  const badges =
+    entry.hasTotp || entry.needsReview ? (
+      <>
+        {entry.hasTotp ? (
+          <View style={styles.totpTag}>
+            <Ionicons name="shield-checkmark" size={11} color={colors.success} />
+            <Text style={styles.totpText}>2FA</Text>
+          </View>
+        ) : null}
+        {entry.needsReview ? (
+          <View style={styles.newTag}>
+            <Text style={styles.newText}>New</Text>
+          </View>
+        ) : null}
+      </>
+    ) : null;
+
   return (
     <AnimatedPressable
       {...handlers}
-      onPress={() => onOpen(entry.id)}
-      onLongPress={() => onLongPress(entry.id)}
+      onPress={handlePress}
+      onLongPress={selectionMode ? undefined : () => onLongPress(entry.id)}
       delayLongPress={350}
-      accessibilityRole="button"
+      accessibilityRole={selectionMode ? 'checkbox' : 'button'}
+      accessibilityState={selectionMode ? { checked: selected, selected } : undefined}
       accessibilityLabel={a11y}
-      accessibilityHint="Opens the item. Long press for quick actions."
-      accessibilityActions={entryAccessibilityActions(entry)}
-      onAccessibilityAction={onAccessibilityAction}
+      accessibilityHint={selectionMode ? 'Toggles selection' : 'Opens the entry. Long press for quick actions.'}
+      accessibilityActions={selectionMode ? undefined : entryAccessibilityActions(entry)}
+      onAccessibilityAction={selectionMode ? undefined : onAccessibilityAction}
       android_ripple={{ color: colors.ripple }}
       style={[
         styles.row,
         variant === 'card' ? styles.card : styles.grouped,
         variant === 'grouped' && isFirst && styles.top,
         variant === 'grouped' && isLast && styles.bottom,
+        selectionMode && selected && styles.selectedRow,
         pressed && styles.pressed,
         { transform: [{ scale }] },
       ]}
@@ -148,19 +188,23 @@ const EntryRow: React.FC<EntryRowProps> = ({
           <Text style={styles.title} numberOfLines={1}>
             {entry.label}
           </Text>
-          {entry.hasTotp ? (
-            <View style={styles.totpTag}>
-              <Ionicons name="shield-checkmark" size={11} color={colors.success} />
-              <Text style={styles.totpText}>2FA</Text>
-            </View>
-          ) : null}
+          {badgesBelow ? null : badges}
           {entry.pinned ? <Ionicons name="pin" size={14} color={colors.accent} /> : null}
         </View>
+        {badgesBelow && badges ? <View style={styles.badgeLine}>{badges}</View> : null}
         <Text style={styles.subtitle} numberOfLines={1}>
           {subtitle}
         </Text>
       </View>
-      {kind === 'passkey' ? (
+      {selectionMode ? (
+        <View style={styles.selectCheck}>
+          <Ionicons
+            name={selected ? 'checkmark-circle' : 'ellipse-outline'}
+            size={24}
+            color={selected ? colors.accent : colors.outline}
+          />
+        </View>
+      ) : kind === 'passkey' ? (
         // A passkey's private key is never copyable.
         <View style={styles.noCopy} />
       ) : (
@@ -201,9 +245,19 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.borderSubtle,
   },
+  selectedRow: {
+    backgroundColor: colors.accentTint,
+  },
+  selectCheck: {
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   pressed: { backgroundColor: colors.surfaceRaised },
   body: { flex: 1, minWidth: 0, gap: 2 },
   noCopy: { width: 10 },
+  badgeLine: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   titleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   title: { ...textStyles.body, fontWeight: '600', flexShrink: 1 },
   subtitle: textStyles.footnote,
@@ -220,6 +274,13 @@ const useStyles = makeStyles(({ colors, textStyles }) => ({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  newTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radii.pill,
+    backgroundColor: colors.accent,
+  },
+  newText: { ...textStyles.caption, fontWeight: '700', color: colors.onAccent },
   totpTag: {
     flexDirection: 'row',
     alignItems: 'center',

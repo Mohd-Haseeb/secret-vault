@@ -1,11 +1,16 @@
 import Constants from 'expo-constants';
 import { MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MIN_BACKUP_PASSWORD_LENGTH } from '../backup/constants';
+import { loadAutoBackupKeyRecord } from '../storage/autoBackupStorage';
+import { setUiNumber } from '../storage/uiPrefs';
 import { AutoBackupStatus, SecretSummary, StatusMessage, VaultSettings } from '../types';
 import { AutoBackupController, emptyAutoBackupStatus } from './autoBackupController';
 import { autoBackupRunMessage } from './autoBackupText';
 import { readEntriesForBackup } from './backupRead';
 import type { VaultActions } from './contract';
+
+import type * as FileModule from '../backup/backupFile';
+import type * as VerifyModule from '../backup/verify';
 
 type Args = {
   entriesRef: MutableRefObject<SecretSummary[]>;
@@ -34,6 +39,8 @@ export type AutoBackupActions = Pick<
   | 'setAutoBackupPassword'
   | 'setAutoBackupEnabled'
   | 'runAutoBackupNow'
+  | 'checkAutoBackupPassword'
+  | 'verifyBackupFile'
 >;
 
 /** Wires the AutoBackupController into VaultProvider (state, actions, lifecycle). */
@@ -60,6 +67,7 @@ export function useAutoBackup(args: Args): {
     });
   }
   const controller = controllerRef.current;
+  const checkingRef = useRef(false);
 
   useEffect(() => {
     if (args.isLoading) return;
@@ -113,6 +121,7 @@ export function useAutoBackup(args: Args): {
           });
           return false;
         }
+        void setUiNumber('backupPasswordCheckedAt', Date.now());
         // A password only makes sense while backups are on.
         if (!a.settingsRef.current.autoBackupEnabled) {
           return a.updateSettings({ autoBackupEnabled: true });
@@ -134,6 +143,39 @@ export function useAutoBackup(args: Args): {
           return;
         }
         await a.updateSettings({ autoBackupEnabled: false });
+      },
+
+      checkAutoBackupPassword: async (password) => {
+        // One check at a time: the derivation is slow on purpose.
+        if (checkingRef.current) return null;
+        checkingRef.current = true;
+        try {
+          const record = await loadAutoBackupKeyRecord();
+          if (!record) return null;
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { checkBackupPassword } = require('../backup/verify') as typeof VerifyModule;
+          const ok = await checkBackupPassword(password, record);
+          if (ok) void setUiNumber('backupPasswordCheckedAt', Date.now());
+          return ok;
+        } catch (error) {
+          console.warn('Backup password check failed', error);
+          return null;
+        } finally {
+          checkingRef.current = false;
+        }
+      },
+
+      verifyBackupFile: async (fileUri, password) => {
+        try {
+          /* eslint-disable @typescript-eslint/no-require-imports */
+          const { readBackupFile } = require('../backup/backupFile') as typeof FileModule;
+          const { verifyBackupText } = require('../backup/verify') as typeof VerifyModule;
+          /* eslint-enable @typescript-eslint/no-require-imports */
+          return await verifyBackupText(await readBackupFile(fileUri), password);
+        } catch (error) {
+          console.warn('Backup file verification failed', error);
+          return { ok: false, reason: 'invalid-format' };
+        }
       },
 
       runAutoBackupNow: async () => {

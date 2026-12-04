@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import React from 'react';
-import { Animated, Pressable, View } from 'react-native';
+import { Animated, Pressable, Text, View } from 'react-native';
 import { radii } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
 import { haptics } from '../ui';
@@ -46,6 +46,11 @@ const Segment: React.FC<{
     >
       <Animated.View style={[styles.segment, selected && styles.selected, { transform: [{ scale }] }]}>
         <Ionicons name={icon} size={18} color={selected ? colors.onAccent : colors.textSoft} />
+        {selected ? (
+          <Text style={styles.selectedText} numberOfLines={1} maxFontSizeMultiplier={1.2}>
+            {label}
+          </Text>
+        ) : null}
       </Animated.View>
     </Pressable>
   );
@@ -53,8 +58,8 @@ const Segment: React.FC<{
 
 /**
  * Top-left switch between the vault list ("Passwords") and the authenticator
- * view ("2FA codes"). Icons only, to fit the header and the Android search bar;
- * the selected segment is filled lime with a filled icon (not colour alone),
+ * view ("2FA codes"). Icons, plus the selected segment's text label so it isn't
+ * icon-only; the selected segment is filled lime with a filled icon (not colour alone),
  * and each segment is a labelled tab for screen readers.
  */
 const VaultModeSwitch: React.FC<Props> = ({ mode, onChange }) => {
@@ -83,7 +88,7 @@ const VaultModeSwitch: React.FC<Props> = ({ mode, onChange }) => {
 
 export default React.memo(VaultModeSwitch);
 
-const useStyles = makeStyles(({ colors }) => ({
+const useStyles = makeStyles(({ colors, textStyles }) => ({
   track: {
     flexDirection: 'row',
     padding: 2,
@@ -94,11 +99,15 @@ const useStyles = makeStyles(({ colors }) => ({
     backgroundColor: colors.surfaceRaised,
   },
   segment: {
-    width: SEGMENT_W,
+    minWidth: SEGMENT_W,
     height: SEGMENT_H,
+    paddingHorizontal: 11,
+    flexDirection: 'row',
+    gap: 6,
     borderRadius: radii.pill,
     alignItems: 'center',
     justifyContent: 'center',
   },
   selected: { backgroundColor: colors.accent },
+  selectedText: { ...textStyles.labelSmall, color: colors.onAccent },
 }));

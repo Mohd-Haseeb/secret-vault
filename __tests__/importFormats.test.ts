@@ -99,13 +99,16 @@ describe('mapping', () => {
     });
     const parsed = parseImportText(json);
     expect(parsed.skipped).toEqual({ identity: 1, unsupported: 0, empty: 1 });
-    expect(parsed.droppedFields).toBe(1);
+    expect(parsed.droppedFields).toBe(0);
     const { plan } = prepareImport(json, []);
     const [login, note, card] = plan.toSave;
     expect(login.pinned).toBe(true);
     expect(login.draft).toMatchObject({ kind: 'login', collection: 'Work', username: 'u', websites: 'github.com com.gh.app' });
     expect(login.draft.notes).toBe('n\npin: 1');
     expect(login.draft.notes).not.toContain('z');
+    expect(login.draft.secretFields).toContainEqual(
+      expect.objectContaining({ label: 'sec', value: 'z' }),
+    );
     expect(note.draft).toMatchObject({ kind: 'note', secret: 'body', notes: '' });
     expect(card.draft).toMatchObject({ kind: 'card', secret: '4111 1111' });
     expect(card.draft.fields.find((f) => f.key === 'expiry')?.value).toBe('03/30');

@@ -342,6 +342,17 @@ class VaultAutofillModule : Module() {
       }
     }
 
+    AsyncFunction("clearSensitive") { promise: Promise ->
+      val ctx = context
+      Handler(Looper.getMainLooper()).post {
+        try {
+          promise.resolve(SensitiveClipboard.clearNow(ctx))
+        } catch (e: Exception) {
+          promise.resolve(false)
+        }
+      }
+    }
+
     AsyncFunction("setOptions") { options: Map<String, Any?> ->
       AutofillStore.get(context).setOptions(
         copyTotp = options["copyTotpAfterFill"] as? Boolean ?: true,
@@ -361,8 +372,41 @@ class VaultAutofillModule : Module() {
           "displayName" to p.displayName,
           "createdAt" to p.createdAt.toDouble(),
           "targetId" to p.targetId,
+          "appCerts" to p.appCerts,
         )
       }
+    }
+
+    // Strict: a store read failure rejects (nothing is swallowed into "empty").
+    AsyncFunction("listPendingSaves") {
+      AutofillStore.get(context).listPendingSaves().map { p ->
+        mapOf(
+          "id" to p.id,
+          "username" to p.username,
+          "webDomain" to p.webDomain,
+          "packageName" to p.packageName,
+          "displayName" to p.displayName,
+          "createdAt" to p.createdAt.toDouble(),
+          "targetId" to p.targetId,
+          "appCerts" to p.appCerts,
+        )
+      }
+    }
+
+    AsyncFunction("getPendingSavePassword") { id: String ->
+      AutofillStore.get(context).getPendingSavePassword(id)
+    }
+
+    AsyncFunction("getSaveExclusions") {
+      AutofillStore.get(context).saveExclusions()
+    }
+
+    AsyncFunction("addSaveExclusion") { value: String ->
+      AutofillStore.get(context).addSaveExclusion(value)
+    }
+
+    AsyncFunction("removeSaveExclusion") { value: String ->
+      AutofillStore.get(context).removeSaveExclusion(value)
     }
 
     AsyncFunction("discardPendingSave") { id: String ->
@@ -416,6 +460,27 @@ class VaultAutofillModule : Module() {
           key.fill(0)
         } catch (e: Exception) {
           promise.reject("ERR_PBKDF2", "PBKDF2 failed", e)
+        } finally {
+          pw?.fill(0)
+        }
+      }.start()
+    }
+
+    AsyncFunction("deriveKeyArgon2id") { password: String, saltBase64: String, t: Int, m: Int, p: Int, promise: Promise ->
+      // Off the main thread: t=3, m=64 MiB takes about a second and allocates m KiB.
+      Thread {
+        var pw: ByteArray? = null
+        try {
+          pw = password.toByteArray(Charsets.UTF_8)
+          val salt = android.util.Base64.decode(saltBase64, android.util.Base64.DEFAULT)
+          val key = Argon2id.derive(pw, salt, t, m, p, 32)
+          promise.resolve(android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP))
+          key.fill(0)
+        } catch (e: OutOfMemoryError) {
+          // JS falls back to its own implementation; nothing else is affected.
+          promise.reject("ERR_ARGON2", "Argon2id ran out of memory", null)
+        } catch (e: Exception) {
+          promise.reject("ERR_ARGON2", "Argon2id failed", e)
         } finally {
           pw?.fill(0)
         }

@@ -9,7 +9,7 @@ import {
 import { makeStyles, useTheme } from '../../theming';
 import { BrowserAutofillStatus } from '../../types';
 import { useVaultActions, useVaultState } from '../../vault/VaultProvider';
-import { haptics, ListRow, Section } from '../ui';
+import { haptics, ListRow, Section, useConfirm } from '../ui';
 import { animateNextLayout } from '../ui/motion';
 import SetupStep, { StepIndicator, StepState, stepStateLabel } from './SetupStep';
 
@@ -33,9 +33,10 @@ const STORE_FOOTER =
 const AutofillSettings: React.FC = () => {
   const { colors } = useTheme();
   const styles = useStyles();
-  const { updateSettings, setAutofillEnabled, openAutofillSettings, chooseOtherAutofillService, releaseAutofillService, openBrowserAutofillSettings, noteLeavingApp } = useVaultActions();
+  const { updateSettings, setAutofillEnabled, getPendingSaveCount, requestPendingSaveReview, openAutofillSettings, chooseOtherAutofillService, releaseAutofillService, openBrowserAutofillSettings, noteLeavingApp } = useVaultActions();
   const settings = useVaultState((s) => s.settings);
   const autofill = useVaultState((s) => s.autofill);
+  const confirm = useConfirm();
   const [toggling, setToggling] = useState(false);
   const isAndroid = Platform.OS === 'android';
 
@@ -83,19 +84,65 @@ const AutofillSettings: React.FC = () => {
     try {
       const enabled = await setAutofillEnabled(value);
       if (value && enabled) haptics.success();
-      if (!value && !enabled && wasServiceSelected && isAndroid) {
-        Alert.alert(
-          'Autofill turned off',
-          'Android still uses Secret Vault as its autofill service. Switch to Google Password Manager or another service?',
-          [
-            { text: 'Not now', style: 'cancel' },
-            { text: 'Choose service', onPress: () => void chooseOtherAutofillService() },
-          ],
-        );
+      const waiting = !value && enabled ? getPendingSaveCount() : 0;
+      if (waiting > 0) {
+        askAboutPendingSaves(waiting);
+        return;
+      }
+      if (!value && !enabled && wasServiceSelected) {
+        offerOtherService();
       }
     } finally {
       setToggling(false);
     }
+  };
+
+  /** After turning off: Android may still have Secret Vault selected as its service. */
+  const offerOtherService = () => {
+    if (!isAndroid) return;
+    Alert.alert(
+      'Autofill turned off',
+      'Android still uses Secret Vault as its autofill service. Switch to Google Password Manager or another service?',
+      [
+        { text: 'Not now', style: 'cancel' },
+        { text: 'Choose service', onPress: () => void chooseOtherAutofillService() },
+      ],
+    );
+  };
+
+  /**
+   * Turning off was refused because captured logins aren't in the vault yet: they exist only
+   * in the native store, which turning off wipes. Review shows them, "Turn off anyway"
+   * deletes them. The buttons do nothing once the vault locked (useConfirm).
+   */
+  const askAboutPendingSaves = (count: number) => {
+    const wasServiceSelected = autofill.serviceSelected;
+    confirm({
+      // Short title (Android draws it on one line); the count goes in the message.
+      title: 'Logins not saved yet',
+      message:
+        (count === 1
+          ? '1 login you saved from autofill isn’t in your vault yet.'
+          : `${count} logins you saved from autofill aren’t in your vault yet.`) +
+        ' Turning Autofill off erases them. Review them first to keep them.',
+      actions: [
+        { text: 'Review', onPress: () => requestPendingSaveReview() },
+        {
+          text: 'Turn off anyway',
+          destructive: true,
+          onPress: () =>
+            void (async () => {
+              setToggling(true);
+              try {
+                const enabled = await setAutofillEnabled(false, { discardPending: true });
+                if (!enabled && wasServiceSelected) offerOtherService();
+              } finally {
+                setToggling(false);
+              }
+            })(),
+        },
+      ],
+    });
   };
 
   const handleServiceToggle = (value: boolean) => {
@@ -103,14 +150,14 @@ const AutofillSettings: React.FC = () => {
       void openAutofillSettings();
       return;
     }
-    Alert.alert(
-      'Stop autofill?',
-      'Android will stop asking Secret Vault to fill passwords. Your logins stay in the vault, and you can switch back here any time.',
-      [
-        { text: 'Cancel', style: 'cancel' },
+    confirm({
+      title: 'Stop autofill?',
+      message:
+        'Android will stop asking Secret Vault to fill passwords. Your logins stay in the vault, and you can switch back here any time.',
+      actions: [
         {
           text: 'Stop',
-          style: 'destructive',
+          destructive: true,
           onPress: () =>
             void (async () => {
               const released = await releaseAutofillService();
@@ -126,7 +173,7 @@ const AutofillSettings: React.FC = () => {
             })(),
         },
       ],
-    );
+    });
   };
 
   const enabledState: StepState = settings.autofillEnabled ? 'done' : 'todo';
@@ -310,7 +357,7 @@ const AutofillSettings: React.FC = () => {
               key="copy-totp"
               icon="time-outline"
               title="Copy 2FA code after filling"
-              subtitle="For logins with 2FA, copies the current code. It's cleared automatically."
+              subtitle="For logins with 2FA, copies the current code. It’s cleared automatically."
               switchValue={settings.autofillCopyTotp}
               onSwitchChange={(value) => void updateSettings({ autofillCopyTotp: value })}
             />

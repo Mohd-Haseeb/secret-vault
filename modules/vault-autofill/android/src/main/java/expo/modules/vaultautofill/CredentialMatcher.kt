@@ -4,6 +4,13 @@ package expo.modules.vaultautofill
 object CredentialMatcher {
   fun normalizeHost(raw: String): String {
     var h = raw.trim().lowercase()
+    h = when {
+      // [::1]:8080 -> [::1]
+      h.startsWith("[") -> h.substringBefore(']', "").let { if (it.isEmpty()) h else "$it]" }
+      // host:port -> host (a bare IPv6 literal has several colons and is left alone)
+      h.count { it == ':' } == 1 -> h.substringBefore(':')
+      else -> h
+    }
     if (h.startsWith("www.")) h = h.substring(4)
     return h.trimEnd('.')
   }

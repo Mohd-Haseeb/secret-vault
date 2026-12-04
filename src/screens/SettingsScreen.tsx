@@ -2,10 +2,11 @@ import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import Constants from 'expo-constants';
 import React, { useCallback, useState } from 'react';
-import { Alert, Platform, ScrollView, Share, StyleSheet } from 'react-native';
+import { Platform, ScrollView, Share, StyleSheet } from 'react-native';
+import AutofillExclusionsSection from '../components/settings/AutofillExclusionsSection';
 import AutofillSettings from '../components/settings/AutofillSettings';
 import OptionPickerRow, { PickerOption } from '../components/settings/OptionPickerRow';
-import { haptics, ListRow, Section } from '../components/ui';
+import { haptics, ListRow, Section, useConfirm } from '../components/ui';
 import { buildDiagnosticReport, clearDiagnostics, diagnosticContext, getDiagnostics } from '../diagnostics';
 import { RootStackParamList } from '../navigation/types';
 import { layout } from '../theme';
@@ -46,8 +47,10 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
   const { colors } = useTheme();
   const { preference, setPreference } = useAppearance();
   const { updateSettings, refreshAutofillStatus, lockNow } = useVaultActions();
+  const confirm = useConfirm();
   const settings = useVaultState((s) => s.settings);
   const autoBackup = useVaultState((s) => s.autoBackup);
+  const trashedCount = useVaultState((s) => (s.trashedEntries ?? []).length);
   const supportsRuntimeDeviceAuth = useVaultState((s) => s.supportsRuntimeDeviceAuth);
   const [errorCount, setErrorCount] = useState<number | null>(null);
 
@@ -67,35 +70,39 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
   // Local error log (src/diagnostics): shared only through the share sheet, never sent by the app.
   const shareDiagnostics = useCallback(async () => {
     const events = await getDiagnostics();
-    const share = async () => {
-      const report = buildDiagnosticReport(events, diagnosticContext());
-      try {
-        await Share.share({ title: 'Secret Vault diagnostic report', message: report });
-      } catch {
-        haptics.warning();
-      }
-    };
-    const buttons: Parameters<typeof Alert.alert>[2] = [{ text: 'Cancel', style: 'cancel' }];
-    if (events.length > 0) {
-      buttons.push({
-        text: 'Clear',
-        style: 'destructive',
-        onPress: () => {
-          void clearDiagnostics().then(() => {
-            haptics.success();
-            refreshErrorCount();
-          });
-        },
-      });
-    }
-    buttons.push({ text: 'Share', onPress: () => void share() });
-    Alert.alert(
-      'Share diagnostic report?',
-      'It lists recent app errors with the app version and phone model, to help fix problems. ' +
+    confirm({
+      title: 'Share diagnostic report?',
+      message:
+        'It lists recent app errors with the app version and phone model, to help fix problems. ' +
         'It never includes your entries, usernames, passwords, codes or websites. You choose who gets it.',
-      buttons,
-    );
-  }, [refreshErrorCount]);
+      confirmText: 'Share',
+      onConfirm: () => {
+        void (async () => {
+          const report = buildDiagnosticReport(events, diagnosticContext());
+          try {
+            await Share.share({ title: 'Secret Vault diagnostic report', message: report });
+          } catch {
+            haptics.warning();
+          }
+        })();
+      },
+    });
+  }, [confirm]);
+
+  const clearReport = useCallback(() => {
+    confirm({
+      title: 'Clear diagnostic report?',
+      message: 'The recorded app errors are deleted from this phone.',
+      confirmText: 'Clear',
+      destructive: true,
+      onConfirm: () => {
+        void clearDiagnostics().then(() => {
+          haptics.success();
+          refreshErrorCount();
+        });
+      },
+    });
+  }, [confirm, refreshErrorCount]);
 
   return (
     <ScrollView
@@ -104,6 +111,7 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
       keyboardShouldPersistTaps="handled"
     >
       <AutofillSettings />
+      <AutofillExclusionsSection />
 
       <Section title="Security" footer={screenshotFooter}>
         {supportsRuntimeDeviceAuth ? (
@@ -207,6 +215,13 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           subtitle="Create one to copy, e.g. when signing up in another app"
           onPress={() => navigation.navigate('PasswordGenerator')}
         />
+        <ListRow
+          icon="trash-outline"
+          title="Recently deleted"
+          value={trashedCount > 0 ? String(trashedCount) : undefined}
+          subtitle="Restore or permanently delete removed items"
+          onPress={() => navigation.navigate('Trash')}
+        />
       </Section>
 
       <Section
@@ -227,7 +242,7 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
         />
         <ListRow
           icon="bug-outline"
-          title="Share diagnostic report"
+          title="Share report"
           subtitle={
             errorCount === null
               ? 'Recent app errors, to help fix problems'
@@ -237,6 +252,15 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           }
           onPress={() => void shareDiagnostics()}
         />
+        {errorCount ? (
+          <ListRow
+            icon="trash-outline"
+            title="Clear diagnostic report"
+            subtitle="Delete the recorded errors from this phone"
+            chevron={false}
+            onPress={clearReport}
+          />
+        ) : null}
       </Section>
     </ScrollView>
   );

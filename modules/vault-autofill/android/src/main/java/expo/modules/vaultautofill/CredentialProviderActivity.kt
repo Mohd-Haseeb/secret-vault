@@ -3,20 +3,41 @@ package expo.modules.vaultautofill
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import androidx.appcompat.app.AlertDialog
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.credentials.CreatePasswordRequest
 import androidx.credentials.CreatePasswordResponse
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
 import androidx.credentials.GetCredentialResponse
+import androidx.credentials.GetPasswordOption
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PasswordCredential
 import androidx.credentials.PublicKeyCredential
@@ -51,12 +72,16 @@ class CredentialProviderActivity : FragmentActivity() {
     const val EXTRA_ENTRY_ID = "vault_cp_entry_id"
     const val FLOW_GET_PASSKEY = "get_passkey"
     const val FLOW_GET_PASSWORD = "get_password"
+    const val FLOW_SEARCH_PASSWORD = "search_password"
     const val FLOW_CREATE_PASSKEY = "create_passkey"
     const val FLOW_CREATE_PASSWORD = "create_password"
   }
 
   /** What to do once the user is authenticated; built (and validated) in onCreate. */
   private var onAuthenticated: (() -> Unit)? = null
+  private var picker: AlertDialog? = null
+  /** Set once device auth succeeded in this activity instance. Never saved: a recreated activity re-prompts. */
+  private var authenticated = false
   private lateinit var prompt: BiometricPrompt
   private var isCreate = false
 
@@ -83,6 +108,7 @@ class CredentialProviderActivity : FragmentActivity() {
       when (flow) {
         FLOW_GET_PASSKEY -> planGetPasskey(store)
         FLOW_GET_PASSWORD -> planGetPassword(store)
+        FLOW_SEARCH_PASSWORD -> planSearchPassword(store)
         FLOW_CREATE_PASSKEY -> planCreatePasskey(store)
         FLOW_CREATE_PASSWORD -> planCreatePassword(store)
         else -> null
@@ -157,6 +183,7 @@ class CredentialProviderActivity : FragmentActivity() {
     ContextCompat.getMainExecutor(this),
     object : BiometricPrompt.AuthenticationCallback() {
       override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+        authenticated = true
         val run = onAuthenticated ?: return cancelled()
         onAuthenticated = null // one use
         try {
@@ -242,20 +269,239 @@ class CredentialProviderActivity : FragmentActivity() {
     if (!allowed) return failNull("This login isn't saved for ${requesterLabel(caller)}", NotAllowedError())
 
     return Plan("Fill ${meta.label} into ${requesterLabel(caller)}") {
-      val cred = store.getCredential(id) ?: return@Plan fail("Login is unavailable")
-      try {
-        val result = Intent()
-        PendingIntentHandler.setGetCredentialResponse(
-          result,
-          GetCredentialResponse(PasswordCredential(cred.meta.username, String(cred.password))),
-        )
-        store.recordUsage(id)
-        setResult(RESULT_OK, result)
-        finish()
-      } finally {
-        cred.password.fill('\u0000')
-        cred.totp?.fill('\u0000')
+      releasePassword(store, id)
+    }
+  }
+
+  // ---- search password ----
+
+  private fun planSearchPassword(store: AutofillStore): Plan? {
+    val request = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)
+      ?: return failNull("Missing request")
+    val caller = CredentialCallers.resolve(this, request.callingAppInfo)
+      ?: return failNull("Could not verify the requesting app", NotAllowedError())
+    if (request.credentialOptions.none { it is GetPasswordOption }) {
+      return failNull("Missing password option")
+    }
+    val host = PasskeyPolicy.passwordHost(caller)
+    if (caller.origin != null && host == null) {
+      return failNull("Unsupported site", NotAllowedError())
+    }
+    val requester = requesterLabel(caller)
+    return Plan("Unlock Secret Vault to choose a login for $requester") {
+      if (!authenticated || !store.isEnabled()) return@Plan cancelled()
+      val usePackage = caller.origin == null
+      val allowedMetas = store.listMeta().filter { m ->
+        m.hasPassword && (!usePackage || AppCerts.allowed(packageManager, m, caller.packageName))
       }
+      if (allowedMetas.isEmpty()) {
+        Toast.makeText(this, "No logins saved in Secret Vault", Toast.LENGTH_LONG).show()
+        return@Plan cancelled()
+      }
+      fun matchesCaller(m: StoredMeta): Boolean = if (usePackage) {
+        CredentialMatcher.matches(m, null, caller.packageName) &&
+          AppCerts.allowed(packageManager, m, caller.packageName)
+      } else {
+        CredentialMatcher.matches(m, host, null)
+      }
+      val sorted = allowedMetas.sortedWith(
+        compareByDescending<StoredMeta> { matchesCaller(it) }.thenBy { it.label.lowercase() },
+      )
+      showSearchPasswordDialog(store, caller, requester, sorted, ::matchesCaller)
+    }
+  }
+
+  private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+  private fun showSearchPasswordDialog(
+    store: AutofillStore,
+    caller: PasskeyCaller,
+    requester: String,
+    sorted: List<StoredMeta>,
+    matchesCaller: (StoredMeta) -> Boolean,
+  ) {
+    val dialogCtx = ContextThemeWrapper(this, R.style.SecretVault_AlertDialog)
+    val textColor = ContextCompat.getColor(this, R.color.secret_vault_dialog_text)
+    val mutedColor = ContextCompat.getColor(this, R.color.secret_vault_dialog_text_muted)
+
+    val container = LinearLayout(dialogCtx).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(8), dp(20), 0)
+    }
+
+    val searchBox = EditText(dialogCtx).apply {
+      hint = "Search logins…"
+      setSingleLine(true)
+      imeOptions = EditorInfo.IME_ACTION_SEARCH
+      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_FILTER
+      setTextColor(textColor)
+      setHintTextColor(mutedColor)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+      minHeight = dp(44)
+      setPadding(dp(12), dp(8), dp(12), dp(8))
+      background = GradientDrawable().apply {
+        cornerRadius = dp(12).toFloat()
+        setColor(Color.TRANSPARENT)
+        setStroke(dp(1), ColorUtils.setAlphaComponent(mutedColor, 96))
+      }
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+      ).apply { bottomMargin = dp(8) }
+    }
+
+    val emptyView = TextView(dialogCtx).apply {
+      text = "No matching logins"
+      setTextColor(mutedColor)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      gravity = Gravity.CENTER
+      setPadding(0, dp(24), 0, dp(24))
+      visibility = View.GONE
+    }
+
+    var filtered: List<StoredMeta> = sorted
+    val selectableBg = TypedValue().let { tv ->
+      if (dialogCtx.theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)) tv.resourceId else 0
+    }
+    val adapter = object : BaseAdapter() {
+      override fun getCount(): Int = filtered.size
+      override fun getItem(position: Int): StoredMeta = filtered[position]
+      override fun getItemId(position: Int): Long = position.toLong()
+      override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+        val m = filtered[position]
+        val row = (convertView as? LinearLayout) ?: LinearLayout(dialogCtx).apply {
+          orientation = LinearLayout.VERTICAL
+          gravity = Gravity.CENTER_VERTICAL
+          minimumHeight = dp(48)
+          setPadding(dp(4), dp(10), dp(4), dp(10))
+          if (selectableBg != 0) setBackgroundResource(selectableBg)
+          addView(
+            TextView(dialogCtx).apply {
+              setTextColor(textColor)
+              setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+              typeface = Typeface.DEFAULT_BOLD
+              maxLines = 1
+              ellipsize = TextUtils.TruncateAt.END
+            },
+          )
+          addView(
+            TextView(dialogCtx).apply {
+              setTextColor(mutedColor)
+              setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+              maxLines = 1
+              ellipsize = TextUtils.TruncateAt.END
+            },
+          )
+        }
+        val titleView = row.getChildAt(0) as TextView
+        val subtitleView = row.getChildAt(1) as TextView
+        titleView.text = m.label.ifEmpty { m.username }
+        val sub = m.username.ifEmpty { m.websites.firstOrNull().orEmpty() }
+        if (sub.isNotEmpty()) {
+          subtitleView.text = sub
+          subtitleView.visibility = View.VISIBLE
+        } else {
+          subtitleView.visibility = View.GONE
+        }
+        return row
+      }
+    }
+
+    val maxListHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceAtLeast(dp(180))
+    val listView = object : ListView(dialogCtx) {
+      override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxListHeight, MeasureSpec.AT_MOST))
+      }
+    }.apply {
+      this.adapter = adapter
+      this.emptyView = emptyView
+      dividerHeight = 0
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+      )
+    }
+
+    searchBox.addTextChangedListener(object : TextWatcher {
+      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+      override fun afterTextChanged(s: Editable?) {
+        val q = s?.toString()?.trim()?.lowercase().orEmpty()
+        filtered = if (q.isEmpty()) sorted else sorted.filter { m ->
+          m.label.lowercase().contains(q) ||
+            m.username.lowercase().contains(q) ||
+            m.websites.any { it.lowercase().contains(q) }
+        }
+        adapter.notifyDataSetChanged()
+      }
+    })
+
+    listView.setOnItemClickListener { _, _, position, _ ->
+      val picked = filtered.getOrNull(position) ?: return@setOnItemClickListener
+      picker?.setOnCancelListener(null)
+      picker?.dismiss()
+      picker = null
+      confirmAndReleasePassword(store, caller, requester, picked, matchesCaller(picked))
+    }
+
+    container.addView(searchBox)
+    container.addView(listView)
+    container.addView(emptyView)
+
+    picker = AlertDialog.Builder(this, R.style.SecretVault_AlertDialog)
+      .setTitle("Choose a login")
+      .setView(container)
+      .setNegativeButton("Cancel") { _, _ -> cancelled() }
+      .setOnCancelListener { cancelled() }
+      .create()
+      .also { dialog ->
+        @Suppress("DEPRECATION")
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
+      }
+  }
+
+  private fun confirmAndReleasePassword(
+    store: AutofillStore,
+    caller: PasskeyCaller,
+    requester: String,
+    meta: StoredMeta,
+    isMatch: Boolean,
+  ) {
+    if (!authenticated || !store.isEnabled()) return cancelled()
+    // Re-check stored appCerts: a mismatching signer must never be filled even from search.
+    if (caller.origin == null && !AppCerts.allowed(packageManager, meta, caller.packageName)) {
+      return cancelled()
+    }
+    if (isMatch) return releasePassword(store, meta.id)
+    picker = AlertDialog.Builder(this, R.style.SecretVault_AlertDialog)
+      .setTitle("Fill into $requester?")
+      .setMessage("This login isn't saved for $requester. Fill it anyway?")
+      .setPositiveButton("Fill anyway") { _, _ -> releasePassword(store, meta.id) }
+      .setNegativeButton("Cancel") { _, _ -> cancelled() }
+      .setOnCancelListener { cancelled() }
+      .show()
+      .also { dialog ->
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+          ?.setTextColor(ContextCompat.getColor(this, R.color.secret_vault_dialog_danger))
+      }
+  }
+
+  private fun releasePassword(store: AutofillStore, id: String) {
+    if (!authenticated || !store.isEnabled()) return cancelled()
+    val cred = store.getCredential(id) ?: return fail("Login is unavailable")
+    try {
+      val result = Intent()
+      PendingIntentHandler.setGetCredentialResponse(
+        result,
+        GetCredentialResponse(PasswordCredential(cred.meta.username, String(cred.password))),
+      )
+      store.recordUsage(id)
+      setResult(RESULT_OK, result)
+      finish()
+    } finally {
+      cred.password.fill('\u0000')
+      cred.totp?.fill('\u0000')
     }
   }
 
@@ -346,17 +592,26 @@ class CredentialProviderActivity : FragmentActivity() {
     if (caller.origin != null && host == null) return failNull("Unsupported site", NotAllowedError())
     val packageName = if (caller.origin == null) caller.packageName else null
     if (packageName == applicationContext.packageName) return failNull("Nothing to save")
+    if (store.isSaveExcluded(host, packageName)) return failNull("Nothing to save")
 
     // Saving only queues a pending save; the app's own "Save this login?" sheet does the rest,
     // so no device auth is needed (nothing is released).
     return Plan("", needsAuth = false) {
       if (!store.hasExactCredential(host, packageName, pw.id, pw.password)) {
-        store.addPendingSave(
+        val queued = store.addPendingSave(
           PendingSave(
             UUID.randomUUID().toString(), pw.id, pw.password, host, packageName,
             requesterLabel(caller), System.currentTimeMillis(),
+            appCerts = packageName?.let { pkg ->
+              AppCerts.current(packageManager, pkg)?.takeIf { it.isNotEmpty() }
+                ?.let { mapOf(CredentialMatcher.normalizePackage(pkg) to it) }
+            },
           ),
         )
+        if (!queued) {
+          fail("Could not save the login")
+          return@Plan
+        }
         Toast.makeText(this, "Open Secret Vault to review the saved login", Toast.LENGTH_LONG).show()
       }
       val result = Intent()
@@ -369,5 +624,13 @@ class CredentialProviderActivity : FragmentActivity() {
   private fun failNull(message: String, domError: DomError? = null): Plan? {
     fail(message, domError)
     return null
+  }
+
+  override fun onDestroy() {
+    authenticated = false
+    picker?.setOnCancelListener(null)
+    picker?.dismiss()
+    picker = null
+    super.onDestroy()
   }
 }

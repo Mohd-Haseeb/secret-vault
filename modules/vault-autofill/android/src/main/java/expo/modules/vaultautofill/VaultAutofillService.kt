@@ -36,6 +36,12 @@ class VaultAutofillService : AutofillService() {
     private const val STATE_DISPLAY = "vault_display"
     private const val STATE_PASSWORD_ID = "vault_password_id"
     private const val STATE_USERNAME_ID = "vault_username_id"
+    /** Keystore + commit() work for save requests runs here, never on the main thread. */
+    private val saveExecutor: java.util.concurrent.Executor =
+      java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vault-autofill-save").apply { isDaemon = true }
+      }
+
     // Random start: a counter restarting at 1 after process death could reuse a code and let
     // FLAG_UPDATE_CURRENT / CANCEL_CURRENT touch the extras of a still-open sheet's PendingIntent.
     private val requestCodes = AtomicInteger(java.security.SecureRandom().nextInt(1 shl 30) + 10_000)
@@ -56,9 +62,17 @@ class VaultAutofillService : AutofillService() {
       }
 
       val requester = requesterLabel(parsed)
+      // Signer lookups (PackageManager) are per package, so do one per request, and only once a
+      // credential has matched.
+      var certLookup: Pair<Boolean, Set<String>?>? = null
+      val acceptableCerts = {
+        val c = certLookup ?: (true to parsed.packageName?.let { AppCerts.acceptable(packageManager, it) })
+        certLookup = c
+        c.second
+      }
       val allMatches = store.listMeta().filter {
         CredentialMatcher.matches(it, parsed.webDomain, parsed.packageName) &&
-          appVerdict(it, parsed) != CredentialMatcher.AppVerdict.Rejected
+          appVerdict(it, parsed, acceptableCerts) != CredentialMatcher.AppVerdict.Rejected
       }
       if (signal.isCanceled) return
 
@@ -90,7 +104,7 @@ class VaultAutofillService : AutofillService() {
             inlineFor(inline, matches.size, maxInline, searchTitle, null),
           ),
         )
-        if (store.offerSave()) {
+        if (store.offerSave() && !store.isSaveExcluded(parsed.webDomain, parsed.packageName)) {
           saveInfo(parsed)?.let { response.setSaveInfo(it) }
           response.setClientState(
             Bundle().apply {
@@ -117,13 +131,17 @@ class VaultAutofillService : AutofillService() {
    * (browsers, WebViews) are unaffected. Legacy entries (no cert) are NeedsRemember: offered,
    * and the auth activity asks the user once.
    */
-  private fun appVerdict(meta: StoredMeta, parsed: ParsedStructure): CredentialMatcher.AppVerdict {
+  private fun appVerdict(
+    meta: StoredMeta,
+    parsed: ParsedStructure,
+    acceptable: () -> Set<String>?,
+  ): CredentialMatcher.AppVerdict {
     val pkg = parsed.packageName
     if (parsed.webDomain != null || pkg == null) return CredentialMatcher.AppVerdict.Verified
     val key = CredentialMatcher.normalizePackage(pkg)
     val stored = meta.appCerts[key]
     if (stored.isNullOrEmpty()) return CredentialMatcher.AppVerdict.NeedsRemember
-    return CredentialMatcher.appVerdict(stored, AppCerts.acceptable(packageManager, pkg))
+    return CredentialMatcher.appVerdict(stored, acceptable())
   }
 
   private fun saveInfo(parsed: ParsedStructure): SaveInfo? {
@@ -133,7 +151,28 @@ class VaultAutofillService : AutofillService() {
     val b = SaveInfo.Builder(type, arrayOf(pw))
     parsed.usernameId?.let { b.setOptionalIds(arrayOf(it)) }
     if (Build.VERSION.SDK_INT >= 28) b.setFlags(SaveInfo.FLAG_SAVE_ON_ALL_VIEWS_INVISIBLE)
+    // NEGATIVE_BUTTON_STYLE_NEVER is API 30+; below that there is no "Never" action at all.
+    if (Build.VERSION.SDK_INT >= 30) {
+      neverSender(parsed)?.let { b.setNegativeAction(SaveInfo.NEGATIVE_BUTTON_STYLE_NEVER, it) }
+    }
     return b.build()
+  }
+
+  /**
+   * "Never" button of the save UI: a broadcast to our non-exported receiver carrying only the
+   * site or package (never a username or password). Immutable, explicit component; the data
+   * URI keeps one PendingIntent per site.
+   */
+  private fun neverSender(parsed: ParsedStructure): android.content.IntentSender? = try {
+    val value = AutofillStore.get(applicationContext).exclusionKey(parsed.webDomain, parsed.packageName)
+    if (value == null) null else {
+      val intent = Intent(this, NeverSaveReceiver::class.java)
+        .setData(Uri.fromParts("vaultnever", value, null))
+        .putExtra(NeverSaveReceiver.EXTRA_VALUE, value)
+      PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT).intentSender
+    }
+  } catch (_: Exception) {
+    null
   }
 
   /** Inline (keyboard chip) presentation for dataset slot [index], or null when not applicable. */
@@ -223,28 +262,43 @@ class VaultAutofillService : AutofillService() {
     pkg
   }
 
-  /** What a save request led to: saved in place (toast), or handed to the app for review. */
+  /** What a save request led to: saved in place (toast), handed to the app for review, or lost. */
   private sealed class SaveOutcome {
     data class Saved(val updated: Boolean) : SaveOutcome()
     data class Review(val sender: android.content.IntentSender?) : SaveOutcome()
+    /** Nothing was persisted (storage failed). */
+    object Failed : SaveOutcome()
   }
 
   override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-    // Outside the try: a throw from onSuccess must not lead to a second onSuccess call.
-    val outcome = try {
-      handleSave(request)
-    } catch (_: Exception) {
-      null
-    }
-    val sender = (outcome as? SaveOutcome.Review)?.sender
-    if (sender != null) callback.onSuccess(sender) else callback.onSuccess()
-    // Saving doesn't take the user out of the app or site they are signing up to: a short
-    // confirmation is all they see (like Google Password Manager).
-    if (outcome is SaveOutcome.Saved) {
-      val text = if (outcome.updated) R.string.vault_autofill_password_updated else R.string.vault_autofill_password_saved
+    // Keystore and disk work: off the main thread (the callback may be called from any thread).
+    saveExecutor.execute {
+      // Outside the try: a throw from onSuccess must not lead to a second onSuccess call.
+      val outcome = try {
+        handleSave(request)
+      } catch (_: Throwable) {
+        null
+      }
+      val sender = (outcome as? SaveOutcome.Review)?.sender
       try {
-        Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+        if (sender != null) callback.onSuccess(sender) else callback.onSuccess()
       } catch (_: Exception) {
+      }
+      // Saving doesn't take the user out of the app or site they are signing up to: a short
+      // confirmation is all they see (like Google Password Manager).
+      val text = when (outcome) {
+        is SaveOutcome.Saved ->
+          if (outcome.updated) R.string.vault_autofill_password_updated else R.string.vault_autofill_password_saved
+        SaveOutcome.Failed -> R.string.vault_autofill_save_failed
+        else -> null
+      }
+      if (text != null) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+          try {
+            Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+          } catch (_: Exception) {
+          }
+        }
       }
     }
   }
@@ -263,6 +317,7 @@ class VaultAutofillService : AutofillService() {
     val pkg = state?.getString(STATE_PACKAGE)
     val display = state?.getString(STATE_DISPLAY) ?: pkg ?: webDomain ?: "this app"
     if (webDomain == null && pkg == applicationContext.packageName) return null
+    if (store.isSaveExcluded(webDomain, pkg)) return null
 
     var username: String? = null
     var password: String? = null
@@ -292,28 +347,73 @@ class VaultAutofillService : AutofillService() {
 
     if (store.hasExactCredential(webDomain, pkg, user, pass)) return null
 
-    val trusted = webDomain == null || pkg == null || pkg in StructureParser.KNOWN_BROWSERS
-    if (trusted) {
-      val label = display.replaceFirstChar { it.uppercase() }
-      val saved = try {
-        store.saveCaptured("secret_${UUID.randomUUID()}", label, webDomain, pkg, user, pass)
-      } catch (_: Exception) {
-        null // Native write failed: the pending save below still brings it into the vault.
+    // A capture with neither a site nor an app can never match anything: review it.
+    val trusted = (webDomain != null || pkg != null) &&
+      (webDomain == null || pkg == null || pkg in StructureParser.KNOWN_BROWSERS)
+    var reviewCerts: List<String>? = null
+    if (trusted && pkg != null && webDomain == null) {
+      // An app login is saved natively only with the app's signing certs (they bind it to the
+      // app), and never when the login it would update is bound to a different signer.
+      val certs = AppCerts.current(packageManager, pkg)
+      val key = CredentialMatcher.normalizePackage(pkg)
+      val rejected = certs != null && store.listMeta().any {
+        it.username == user && CredentialMatcher.matches(it, webDomain, pkg) &&
+          CredentialMatcher.appVerdict(it.appCerts[key], AppCerts.acceptable(packageManager, pkg)) ==
+          CredentialMatcher.AppVerdict.Rejected && !it.appCerts[key].isNullOrEmpty()
       }
-      store.addPendingSave(
-        PendingSave(
-          UUID.randomUUID().toString(), user, pass, webDomain, pkg, display, System.currentTimeMillis(),
-          targetId = saved?.first ?: "secret_${UUID.randomUUID()}",
-        ),
-      )
-      return SaveOutcome.Saved(updated = saved?.second == true)
+      if (certs != null && !rejected) return saveNatively(store, webDomain, pkg, display, user, pass, certs)
+      // Review path: carry readable certs (not a mismatching signer's) so the package stays an app.
+      if (!rejected) reviewCerts = certs
+    } else if (trusted) {
+      return saveNatively(store, webDomain, pkg, display, user, pass, null)
     }
+    return queueForReview(store, webDomain, pkg, display, user, pass, reviewCerts)
+  }
 
-    store.addPendingSave(
-      PendingSave(UUID.randomUUID().toString(), user, pass, webDomain, pkg, display, System.currentTimeMillis()),
+  private fun saveNatively(
+    store: AutofillStore, webDomain: String?, pkg: String?, display: String,
+    user: String, pass: String, certs: List<String>?,
+  ): SaveOutcome? {
+    val label = display.replaceFirstChar { it.uppercase() }
+    val result = try {
+      store.saveCapturedWithPending(
+        "secret_${UUID.randomUUID()}", UUID.randomUUID().toString(), label, webDomain, pkg, user, pass, certs, display,
+      )
+    } catch (_: Exception) {
+      AutofillStore.Capture.FAILED
+    }
+    return when (result) {
+      AutofillStore.Capture.SAVED -> SaveOutcome.Saved(updated = false)
+      AutofillStore.Capture.UPDATED -> SaveOutcome.Saved(updated = true)
+      AutofillStore.Capture.REVIEW -> reviewOutcome()
+      AutofillStore.Capture.DISABLED -> null // turned off mid-save: stay silent
+      AutofillStore.Capture.FAILED -> SaveOutcome.Failed
+    }
+  }
+
+  private fun queueForReview(
+    store: AutofillStore, webDomain: String?, pkg: String?, display: String, user: String, pass: String,
+    certs: List<String>? = null,
+  ): SaveOutcome? {
+    val appCerts = if (webDomain == null && pkg != null && !certs.isNullOrEmpty()) {
+      mapOf(CredentialMatcher.normalizePackage(pkg) to certs)
+    } else null
+    val queued = store.addPendingSave(
+      PendingSave(
+        UUID.randomUUID().toString(), user, pass, webDomain, pkg, display, System.currentTimeMillis(),
+        appCerts = appCerts,
+      ),
     )
+    return when {
+      queued -> reviewOutcome()
+      !store.isEnabled() -> null
+      else -> SaveOutcome.Failed
+    }
+  }
+
+  private fun reviewOutcome(): SaveOutcome {
     if (Build.VERSION.SDK_INT < 28) return SaveOutcome.Review(null)
-    val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+    val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return SaveOutcome.Review(null)
     launch.data = Uri.parse("secretvault://pending-save")
     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     return SaveOutcome.Review(
