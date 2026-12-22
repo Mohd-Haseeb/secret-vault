@@ -1,0 +1,30 @@
+{
+  "name": "secret-vault-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Secret Vault for Chrome: an offline, read-only copy of your phone vault, opened from its encrypted backup file.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build",
+    "zip": "node build.mjs && cd dist && zip -qr ../secret-vault-extension.zip ."
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^24.19.5",
+    "@types/wicg-file-system-access": "^2023.10.7",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.2.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
