@@ -1,5 +1,5 @@
 import { NavigationContext } from '@react-navigation/native';
-import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Keyboard,
@@ -122,6 +122,19 @@ const Sheet: React.FC<Props> = ({ visible, onClose, title, subtitle, children, f
     });
   }, [visible, hidden, reduced, ty]);
 
+  const springBack = useCallback(() => {
+    if (reducedRef.current) {
+      ty.setValue(0);
+      return;
+    }
+    Animated.spring(ty, {
+      toValue: 0,
+      ...motion.spring,
+      overshootClamping: true,
+      useNativeDriver: true,
+    }).start();
+  }, [ty]);
+
   // Drag the handle / title area down to dismiss.
   const pan = useMemo(
     () =>
@@ -132,33 +145,17 @@ const Sheet: React.FC<Props> = ({ visible, onClose, title, subtitle, children, f
         onPanResponderRelease: (_e, g) => {
           if (g.dy > DISMISS_DISTANCE || g.vy > DISMISS_VELOCITY) {
             onCloseRef.current();
+            // Still open a moment later: the owner refused to close (busy), so don't hang halfway.
+            setTimeout(() => {
+              if (visibleRef.current) springBack();
+            }, 50);
             return;
           }
-          if (reducedRef.current) {
-            ty.setValue(0);
-            return;
-          }
-          Animated.spring(ty, {
-            toValue: 0,
-            ...motion.spring,
-            overshootClamping: true,
-            useNativeDriver: true,
-          }).start();
+          springBack();
         },
-        onPanResponderTerminate: () => {
-          if (reducedRef.current) {
-            ty.setValue(0);
-            return;
-          }
-          Animated.spring(ty, {
-            toValue: 0,
-            ...motion.spring,
-            overshootClamping: true,
-            useNativeDriver: true,
-          }).start();
-        },
+        onPanResponderTerminate: () => springBack(),
       }),
-    [ty],
+    [springBack, ty],
   );
 
   const backdropOpacity = ty.interpolate({

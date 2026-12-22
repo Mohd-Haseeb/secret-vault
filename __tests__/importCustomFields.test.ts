@@ -1,11 +1,14 @@
 jest.mock('expo-crypto', () => require('./support/expoCryptoMock'));
 
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, configure, render, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { parseImportText, prepareImport } from '../src/import';
 import { resetIndexCacheForTests } from '../src/storage/vaultStorage';
 import { createEmptyDraft, createSecretEntry } from '../src/vault/vaultHelpers';
 import { useVault, VaultProvider } from '../src/vault/VaultProvider';
+
+// Suites run in parallel; the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 5000 });
 
 const mockStore = new Map<string, string>();
 const mockFiles = new Map<string, string>();

@@ -35,6 +35,16 @@ module.exports = (() => {
       }
       return new AESSealedData(toBuf(iv), toBuf(ct), toBuf(tag));
     }
+    static fromCombined(combined, config) {
+      const all = toBuf(combined);
+      const iv = config?.ivLength ?? 12;
+      const tag = config?.tagLength ?? 16;
+      return new AESSealedData(all.subarray(0, iv), all.subarray(iv, all.length - tag), all.subarray(all.length - tag));
+    }
+    async combined(enc) {
+      const b = Buffer.concat([this.ivB, this.ct, this.tagB]);
+      return enc === 'base64' ? b.toString('base64') : new Uint8Array(b);
+    }
     async iv(enc) {
       return enc === 'base64' ? this.ivB.toString('base64') : new Uint8Array(this.ivB);
     }
@@ -43,7 +53,9 @@ module.exports = (() => {
     }
     async ciphertext(o) {
       const b = o.includeTag ? Buffer.concat([this.ct, this.tagB]) : this.ct;
-      return o.encoding === 'base64' ? b.toString('base64') : new Uint8Array(b);
+      // Same contract as the native modules (Android and iOS, 58.0.9): the option is called
+      // `outputFormat`; the documented `encoding` is ignored, so it returns bytes.
+      return o.outputFormat === 'base64' ? b.toString('base64') : new Uint8Array(b);
     }
   }
   return {
@@ -55,14 +67,15 @@ module.exports = (() => {
       const iv = nodeCrypto.randomBytes(opts.nonce.length);
       const c = nodeCrypto.createCipheriv('aes-256-gcm', key.raw, iv);
       c.setAAD(Buffer.from(opts.additionalData));
-      const ct = Buffer.concat([c.update(Buffer.from(pt)), c.final()]);
+      const ct = Buffer.concat([c.update(toBuf(pt)), c.final()]);
       return new AESSealedData(iv, ct, c.getAuthTag());
     },
     aesDecryptAsync: async (sealed, key, opts) => {
       const d = nodeCrypto.createDecipheriv('aes-256-gcm', key.raw, sealed.ivB);
       d.setAAD(Buffer.from(opts.additionalData));
       d.setAuthTag(sealed.tagB);
-      return new Uint8Array(Buffer.concat([d.update(sealed.ct), d.final()]));
+      const out = Buffer.concat([d.update(sealed.ct), d.final()]);
+      return opts.output === 'base64' ? out.toString('base64') : new Uint8Array(out);
     },
   };
 })();

@@ -2,6 +2,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, AppState, Platform, Text } from 'react-native';
 import {
+  isCardAutofillSupported,
   isCredentialProviderEnabled,
   isCredentialProviderSupported,
   openCredentialProviderSettings,
@@ -21,7 +22,9 @@ function browserState(browser: BrowserAutofillStatus): StepState {
   return browser.mode === 'on' ? 'done' : browser.mode === 'off' ? 'todo' : 'unknown';
 }
 
-const FILL_AUTH_FOOTER_ANDROID = 'Every fill asks for your fingerprint, face or screen lock.';
+/** What a fill asks for: with a vault password the phone's screen lock doesn't count. */
+const AUTH_METHODS = 'fingerprint, face or screen lock';
+const AUTH_METHODS_PASSWORD = 'fingerprint, face or vault password';
 const STORE_FOOTER =
   'Logins with a username or website are copied, encrypted, into a separate autofill store on this device. Turning autofill off erases that copy.';
 
@@ -33,11 +36,14 @@ const STORE_FOOTER =
 const AutofillSettings: React.FC = () => {
   const { colors } = useTheme();
   const styles = useStyles();
-  const { updateSettings, setAutofillEnabled, getPendingSaveCount, requestPendingSaveReview, openAutofillSettings, chooseOtherAutofillService, releaseAutofillService, openBrowserAutofillSettings, noteLeavingApp } = useVaultActions();
+  const { updateSettings, setAutofillEnabled, setCardAutofillEnabled, getPendingSaveCount, requestPendingSaveReview, openAutofillSettings, chooseOtherAutofillService, releaseAutofillService, openBrowserAutofillSettings, noteLeavingApp } = useVaultActions();
   const settings = useVaultState((s) => s.settings);
   const autofill = useVaultState((s) => s.autofill);
+  const passwordOn = useVaultState((s) => !!s.vaultGate && s.vaultGate.password !== 'off');
+  const authMethods = passwordOn ? AUTH_METHODS_PASSWORD : AUTH_METHODS;
   const confirm = useConfirm();
   const [toggling, setToggling] = useState(false);
+  const [togglingCards, setTogglingCards] = useState(false);
   const isAndroid = Platform.OS === 'android';
 
   // Android 14+: is Secret Vault turned on in "Passwords, passkeys & autofill"?
@@ -76,6 +82,16 @@ const AutofillSettings: React.FC = () => {
       </Section>
     );
   }
+
+  const handleCardsToggle = async (value: boolean) => {
+    if (togglingCards) return;
+    setTogglingCards(true);
+    try {
+      if ((await setCardAutofillEnabled(value)) && value) haptics.success();
+    } finally {
+      setTogglingCards(false);
+    }
+  };
 
   const handleToggle = async (value: boolean) => {
     if (toggling) return;
@@ -201,7 +217,7 @@ const AutofillSettings: React.FC = () => {
       subtitle={
         settings.autofillEnabled
           ? 'Your logins are ready to fill.'
-          : 'Confirm with your fingerprint, face or screen lock to copy your logins to autofill.'
+          : `Confirm with your ${authMethods} to copy your logins to autofill.`
       }
       subtitleLines={3}
       switchValue={settings.autofillEnabled}
@@ -210,6 +226,21 @@ const AutofillSettings: React.FC = () => {
       accessibilityLabel={`Step 1 of ${total}, ${stepStateLabel(enabledState)}: Turn on autofill in Secret Vault`}
     />
   );
+
+  // The iOS extension only knows the phone's own prompt, which would get around the password.
+  if (!isAndroid && passwordOn) {
+    return (
+      <Section title="AutoFill">
+        <ListRow
+          icon="information-circle-outline"
+          iconColor={colors.info}
+          title="Not available with a vault password"
+          subtitle="iPhone AutoFill can’t ask for your vault password. Remove the password to use AutoFill."
+          subtitleLines={3}
+        />
+      </Section>
+    );
+  }
 
   if (!isAndroid) {
     // iOS (IOS_AUTOFILL builds): the system setting can't be deep-linked or
@@ -259,7 +290,7 @@ const AutofillSettings: React.FC = () => {
             </Text>
           )
         }
-        footer={`${FILL_AUTH_FOOTER_ANDROID} ${STORE_FOOTER}`}
+        footer={`Every fill asks for your ${authMethods}. ${STORE_FOOTER}`}
       >
         {ready ? (
           <ListRow
@@ -350,6 +381,18 @@ const AutofillSettings: React.FC = () => {
               subtitle="After you sign in somewhere new, ask whether to keep the login here."
               switchValue={settings.autofillOfferSave}
               onSwitchChange={(value) => void updateSettings({ autofillOfferSave: value })}
+            />
+          ) : null}
+          {showOptions && isCardAutofillSupported() ? (
+            <ListRow
+              key="fill-cards"
+              icon="card-outline"
+              title="Fill payment cards"
+              subtitle="Copies card numbers, expiry dates, names and security codes to autofill. Never PINs, notes or custom fields."
+              subtitleLines={4}
+              switchValue={!!settings.autofillCards}
+              onSwitchChange={(value) => void handleCardsToggle(value)}
+              loading={togglingCards}
             />
           ) : null}
           {showOptions ? (

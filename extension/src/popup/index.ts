@@ -1,3 +1,4 @@
+import { browserName } from '../shared/browser';
 import { normalizeWebsites, type LoginFields } from '../shared/changes';
 import { checkFolder, requestFolderAccess, syncChangesFile, type FolderCheck } from '../shared/folder';
 import { generatePassphrase, generatePassword } from '../shared/generator';
@@ -80,7 +81,7 @@ function renderSetup() {
     h(
       'main',
       { class: 'pad stack' },
-      h('h1', null, 'Your vault, in Chrome'),
+      h('h1', null, `Your vault, in ${browserName()}`),
       h(
         'p',
         { class: 'muted' },

@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Expiry reminders (off until the user turns them on): show the notification, and set the
+       inexact alarms again after a reboot, which drops them. -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
   <!-- Read Chrome's "Autofill using another service" state and deep-link to it. -->
   <queries>
     <package android:name="com.android.chrome" />
@@ -77,5 +82,19 @@
     <receiver
       android:name="expo.modules.vaultautofill.ClipboardClearReceiver"
       android:exported="false" />
+
+    <!-- Expiry reminders: the alarm, and re-arming after a reboot or update. System broadcasts
+         reach a receiver that isn't exported. -->
+    <receiver
+      android:name="expo.modules.vaultautofill.ReminderReceiver"
+      android:exported="false" />
+    <receiver
+      android:name="expo.modules.vaultautofill.ReminderBootReceiver"
+      android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+      </intent-filter>
+    </receiver>
   </application>
 </manifest>

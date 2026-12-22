@@ -1,10 +1,21 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Animated,
+  KeyboardAvoidingView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { makeStyles, useTheme } from '../theming';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
-import { Button } from './ui';
+import type { VaultGateStatus } from '../types';
+import EraseVaultPanel from './app/EraseVaultPanel';
+import { useVaultPasswordEntry } from './app/useVaultPasswordEntry';
+import { Button, TextField } from './ui';
 import { dur, motion, useReducedMotion } from './ui/motion';
 
 /**
@@ -19,6 +30,7 @@ const VaultLockOverlay: React.FC = () => {
   const isLoading = useVaultState((s) => s.isLoading);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const supportsRuntimeDeviceAuth = useVaultState((s) => s.supportsRuntimeDeviceAuth);
+  const vaultGate = useVaultState((s) => s.vaultGate);
   const insets = useSafeAreaInsets();
   const reduced = useReducedMotion();
   const covering = isLoading || sessionLocked;
@@ -85,6 +97,7 @@ const VaultLockOverlay: React.FC = () => {
       <OverlayBody
         isLoading={isLoading}
         supportsRuntimeDeviceAuth={supportsRuntimeDeviceAuth}
+        vaultGate={vaultGate}
         fade={fade}
         covering={covering}
         onUnlock={onUnlock}
@@ -98,6 +111,7 @@ const VaultLockOverlay: React.FC = () => {
 type BodyProps = {
   isLoading: boolean;
   supportsRuntimeDeviceAuth: boolean;
+  vaultGate: VaultGateStatus;
   fade: Animated.Value;
   covering: boolean;
   onUnlock: () => void;
@@ -108,6 +122,7 @@ type BodyProps = {
 const OverlayBody: React.FC<BodyProps> = ({
   isLoading,
   supportsRuntimeDeviceAuth,
+  vaultGate,
   fade,
   covering,
   onUnlock,
@@ -116,16 +131,34 @@ const OverlayBody: React.FC<BodyProps> = ({
 }) => {
   const { colors, textStyles } = useTheme();
   const styles = useStyles();
+  const withPassword = vaultGate.password === 'on';
+  const [eraseOpen, setEraseOpen] = useState(false);
+  const erasing = eraseOpen && covering && vaultGate.eraseOffered;
+  const subtitle = erasing
+    ? 'There’s no way to reset a vault password, but you can start over.'
+    : withPassword
+      ? vaultGate.biometrics === 'changed'
+        ? 'The fingerprints or faces on this phone changed. Enter your vault password.'
+        : vaultGate.biometrics === 'on'
+          ? 'Unlock with your fingerprint or face, or your vault password'
+          : 'Enter your vault password'
+      : vaultGate.password === 'unreadable'
+        ? 'Your vault password couldn’t be read, so the vault stays locked. Your entries are still stored.'
+        : supportsRuntimeDeviceAuth
+          ? 'Unlock with your fingerprint, face or screen lock'
+          : 'Device authentication is not available. Unlock only dismisses the privacy screen.';
   return (
     <>
       {isLoading ? (
         <ActivityIndicator size="large" color={colors.accent} accessibilityLabel="Loading vault" />
       ) : (
+        <KeyboardAvoidingView behavior="padding" style={styles.keyboard}>
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={styles.content}
           showsVerticalScrollIndicator={false}
           bounces={false}
+          keyboardShouldPersistTaps="handled"
         >
           <View style={styles.spacer} />
           <Animated.View
@@ -139,12 +172,10 @@ const OverlayBody: React.FC<BodyProps> = ({
             <Ionicons name={covering ? 'lock-closed' : 'lock-open'} size={36} color={colors.accent} />
           </Animated.View>
           <Text style={[textStyles.title, styles.center]} accessibilityRole="header">
-            Secret Vault is locked
+            {erasing ? 'Erase this vault?' : 'Secret Vault is locked'}
           </Text>
           <Text style={[textStyles.subhead, styles.center, styles.subtitle]}>
-            {supportsRuntimeDeviceAuth
-              ? 'Unlock with your fingerprint, face or screen lock'
-              : 'Device authentication is not available. Unlock only dismisses the privacy screen.'}
+            {subtitle}
           </Text>
           <View style={styles.spacer} />
           {/* Polite live region: a failed unlock must be heard and seen. */}
@@ -154,23 +185,95 @@ const OverlayBody: React.FC<BodyProps> = ({
             ) : null}
           </View>
           {/* Bottom, in the thumb zone. */}
-          <Button
-            title={failure ? 'Try again' : 'Unlock'}
-            loading={busy}
-            disabled={busy}
-            icon="lock-open-outline"
-            size="lg"
-            fullWidth
-            onPress={onUnlock}
-            accessibilityLabel={failure ? 'Try again' : 'Unlock'}
-          />
+          {erasing ? (
+            <EraseVaultPanel
+              unreadable={vaultGate.password === 'unreadable'}
+              onCancel={() => setEraseOpen(false)}
+            />
+          ) : withPassword ? (
+            <PasswordUnlock
+              canUseBiometrics={vaultGate.biometrics === 'on'}
+              onBiometrics={onUnlock}
+              busy={busy}
+            />
+          ) : (
+            <Button
+              title={failure ? 'Try again' : 'Unlock'}
+              loading={busy}
+              disabled={busy}
+              icon="lock-open-outline"
+              size="lg"
+              fullWidth
+              onPress={onUnlock}
+              accessibilityLabel={failure ? 'Try again' : 'Unlock'}
+            />
+          )}
+          {vaultGate.eraseOffered && !erasing ? (
+            <Button
+              title={withPassword ? 'Forgot your password?' : 'Start over'}
+              variant="tertiary"
+              fullWidth
+              disabled={busy}
+              onPress={() => setEraseOpen(true)}
+            />
+          ) : null}
           <View style={styles.footnoteRow}>
             <Ionicons name="phone-portrait-outline" size={14} color={colors.textFaint} />
             <Text style={textStyles.footnote}>Your vault stays on this device.</Text>
           </View>
         </ScrollView>
+        </KeyboardAvoidingView>
       )}
     </>
+  );
+};
+
+/** The vault password on the lock screen; biometrics, when on, stay one tap away. */
+const PasswordUnlock: React.FC<{
+  canUseBiometrics: boolean;
+  onBiometrics: () => void;
+  busy: boolean;
+}> = ({ canUseBiometrics, onBiometrics, busy }) => {
+  const styles = useStyles();
+  const { submitVaultPassword } = useVaultActions();
+  const entry = useVaultPasswordEntry(submitVaultPassword);
+  return (
+    <View style={styles.password}>
+      <TextField
+        label="Vault password"
+        value={entry.value}
+        onChangeText={entry.setValue}
+        secureToggle
+        // With biometrics on, their prompt opens first; a keyboard behind it would only flicker.
+        autoFocus={!canUseBiometrics}
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete="off"
+        importantForAutofill="no"
+        returnKeyType="done"
+        onSubmitEditing={() => void entry.onSubmit()}
+        error={entry.error}
+      />
+      <Button
+        title="Unlock"
+        icon="lock-open-outline"
+        size="lg"
+        fullWidth
+        loading={entry.busy}
+        disabled={entry.busy || entry.waiting || entry.value.length === 0}
+        onPress={() => void entry.onSubmit()}
+      />
+      {canUseBiometrics ? (
+        <Button
+          title="Use fingerprint or face"
+          icon="finger-print-outline"
+          variant="tertiary"
+          fullWidth
+          disabled={busy || entry.busy}
+          onPress={onBiometrics}
+        />
+      ) : null}
+    </View>
   );
 };
 
@@ -185,6 +288,8 @@ const useStyles = makeStyles(({ colors }) => ({
     padding: 24,
   },
   scroll: { flex: 1, width: '100%', maxWidth: 360 },
+  keyboard: { flex: 1, width: '100%', alignItems: 'center' },
+  password: { alignSelf: 'stretch', gap: 12 },
   content: { flexGrow: 1, width: '100%', alignItems: 'center', paddingBottom: 24 },
   failureBox: { alignSelf: 'stretch', minHeight: 20, marginBottom: 12 },
   failure: { color: colors.error },

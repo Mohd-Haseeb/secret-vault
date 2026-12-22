@@ -33,6 +33,7 @@ import {
   normalizeLabelForComparison,
   parseTotp,
   toSecretSummary,
+  withListedAttachments,
 } from '../vaultHelpers';
 import { mirrorsToAutofill, warn } from './helpers';
 import type { VaultCore } from './types';
@@ -226,13 +227,16 @@ export function useEntryActions(
               passwordChangedAt,
               history,
               historyCount: history.length,
+              // Dismissed health warnings were about the old password.
+              healthIgnored:
+                (currentSecret ?? '') === created.secret ? existingEntry.healthIgnored : undefined,
             };
           } else {
             nextEntry = { ...created, historyCount: 0 };
           }
 
           await saveSecretEntry(nextEntry);
-          const summary = toSecretSummary(nextEntry);
+          const summary = withListedAttachments(toSecretSummary(nextEntry), entriesRef.current);
           setEntries((current) => [
             summary,
             ...current.filter((entry) => entry.id !== nextEntry.id),
@@ -295,7 +299,9 @@ export function useEntryActions(
           throw error;
         }
 
-        const trashed: SecretSummary = { ...entry, pinned: false, deletedAt };
+        // As listed now: a file may have been added while this was being written.
+        const latest = entriesRef.current.find((item) => item.id === id) ?? entry;
+        const trashed: SecretSummary = { ...latest, pinned: false, deletedAt };
         setEntries((current) => current.filter((item) => item.id !== id));
         setTrashedEntries((current) => [
           trashed,
@@ -376,7 +382,8 @@ export function useEntryActions(
       if (trashed.kind === 'passkey') {
         await removePasskeyTombstones([passkeyNativeId(trashed)]);
       }
-      const restored: SecretSummary = { ...trashed, label: nextLabel };
+      const latest = trashedEntriesRef.current.find((item) => item.id === id) ?? trashed;
+      const restored: SecretSummary = { ...latest, label: nextLabel };
       delete restored.deletedAt;
 
       setTrashedEntries((current) => current.filter((item) => item.id !== id));
@@ -712,7 +719,7 @@ export function useEntryActions(
 
         const movedIds = new Set(targets.map((entry) => entry.id));
         const movedTrashed = targets.map((entry) => ({
-          ...entry,
+          ...(entriesRef.current.find((item) => item.id === entry.id) ?? entry),
           pinned: false,
           deletedAt: now,
         }));
@@ -778,7 +785,18 @@ export function useEntryActions(
           fields: entry.fields ?? [],
         };
       }
-      const bundle = await revealSecretBundle(entry.id);
+      let bundle: Awaited<ReturnType<typeof revealSecretBundle>>;
+      try {
+        // Strict: saving a draft that is missing what couldn't be read would delete it.
+        bundle = await revealSecretBundle(entry.id, { strict: true });
+      } catch (error) {
+        warn('Failed to read an entry for editing', error);
+        setStatusMessage({
+          tone: 'error',
+          text: 'Part of this entry couldn’t be read, so it can’t be edited right now. Nothing was changed. Please try again.',
+        });
+        return null;
+      }
       if (!bundle) {
         return null;
       }

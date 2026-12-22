@@ -5,9 +5,11 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { canAddWifiNetwork } from '../../modules/vault-autofill';
 import FadeIn from '../components/app/FadeIn';
+import AttachmentsSection from '../components/entry/AttachmentsSection';
 import FieldRow from '../components/entry/FieldRow';
 import { PasswordHistoryEmpty, PasswordHistoryRow } from '../components/entry/PasswordHistoryList';
 import QrCodeView from '../components/entry/QrCodeView';
+import RecoveryCodeRow from '../components/entry/RecoveryCodeRow';
 import { isAppPackage } from '../components/entry/sites';
 import { TotpCodeDisplay, useTotp } from '../components/entry/TotpCodeView';
 import { totpSpokenLabel } from '../components/entry/totpWindow';
@@ -20,6 +22,14 @@ import { RootStackParamList } from '../navigation/types';
 import { layout, radii } from '../theme';
 import { makeStyles, useTheme } from '../theming';
 import { EntryKind, PasswordHistoryItem, SecretBundle, TotpParams } from '../types';
+import { entryExpiryMs, formatIsoDay } from '../vault/expiry';
+import {
+  parseRecoveryCodes,
+  RECOVERY_CODES_KEY,
+  RECOVERY_CODES_LABEL,
+  serializeRecoveryCodes,
+} from '../vault/recoveryCodes';
+import { recoveryReveals } from '../vault/recoveryReveals';
 import { ENTRY_TEMPLATES, resolveEntryKind } from '../vault/templates';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 import {
@@ -53,6 +63,7 @@ const KIND_NOUN: Record<EntryKind, string> = {
   apiKey: 'API key',
   sshKey: 'SSH key',
   bank: 'bank account',
+  identity: 'ID document',
   note: 'note',
   secret: 'secret',
   passkey: 'passkey',
@@ -100,7 +111,7 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   const styles = useStyles();
   const isFocused = useIsFocused();
   const confirm = useConfirm();
-  const { joinWifiNetwork, shareWifiQrImage, revealSecretBundle, revealTotp, copySecret, copyUsername, copyField, copySecretField, copyTotpCode, loadPasswordHistory, copyHistoryValue, loadDraftForEditing, deleteSecret, togglePinned, markEntryReviewed, showStatusMessage } = useVaultActions();
+  const { joinWifiNetwork, shareWifiQrImage, revealSecretBundle, revealTotp, copySecret, copyUsername, copyField, copySecretField, copyTotpCode, loadPasswordHistory, copyHistoryValue, loadDraftForEditing, deleteSecret, togglePinned, markEntryReviewed, showStatusMessage, copyText, setRecoveryCodeUsed } = useVaultActions();
   const lockVersion = useVaultState((s) => s.lockVersion);
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const [bundle, setBundle] = useState<SecretBundle | null>(null);
@@ -168,6 +179,14 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
     hasLeftRef.current = true;
     navigation.goBack();
   };
+
+  // While the codes are on screen (revealed behind auth), marking one doesn't prompt again.
+  const codesShown = !!bundle && !!shown[RECOVERY_CODES_KEY];
+  useLayoutEffect(() => {
+    if (!codesShown) return;
+    recoveryReveals.grant(secretID);
+    return () => recoveryReveals.revoke(secretID);
+  }, [codesShown, secretID]);
 
   const missing = !entry;
   useEffect(() => {
@@ -395,6 +414,28 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
 
   const copyHistoryItem = (index: number) => void copied(copyHistoryValue(entry.id, index));
 
+  const copyRecoveryCode = (code: string) => void copied(copyText(code, 'Recovery code'));
+
+  const markRecoveryCode = (index: number, used: boolean) =>
+    void runBusy(async () => {
+      const version = lockVersionRef.current;
+      if (!(await setRecoveryCodeUsed(entry.id, index, used))) return;
+      if (version !== lockVersionRef.current) return;
+      haptics.selection();
+      setBundle(
+        (current) =>
+          current && {
+            ...current,
+            secretFields: current.secretFields.map((field) => {
+              if (field.key !== RECOVERY_CODES_KEY) return field;
+              const codes = parseRecoveryCodes(field.value);
+              if (codes[index]) codes[index] = { ...codes[index], used };
+              return { ...field, value: serializeRecoveryCodes(codes) };
+            }),
+          },
+      );
+    });
+
   // Opening a website deliberately does NOT call noteLeavingApp(): the user is
   // leaving the app for a browser while this entry is on screen, which is the
   // case the lock timeout exists for. With "Immediately" the vault locks on
@@ -411,7 +452,15 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
   const extraBundleKeys = (bundle?.secretFields ?? [])
     .filter((f) => f.value && !secretKeys.includes(f.key))
     .map((f) => f.key);
-  const allSecretKeys = [...secretKeys, ...extraBundleKeys];
+  // A login's recovery codes get their own list instead of one hidden-field row.
+  const hasRecoveryCodes = kind === 'login' && secretKeys.includes(RECOVERY_CODES_KEY);
+  const allSecretKeys = [...secretKeys, ...extraBundleKeys].filter(
+    (key) => !(kind === 'login' && key === RECOVERY_CODES_KEY),
+  );
+  const recoveryCodes = codesShown
+    ? parseRecoveryCodes(bundle?.secretFields.find((f) => f.key === RECOVERY_CODES_KEY)?.value)
+    : [];
+  const codesLeft = `${recoveryCodes.filter((c) => !c.used).length} of ${recoveryCodes.length} left`;
   const secretLabel = (key: string) =>
     template.secretFields.find((f) => f.key === key)?.label ??
     bundle?.secretFields.find((f) => f.key === key)?.label ??
@@ -441,7 +490,21 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
     entry.username;
   const ssid = entry.fields?.find((f) => f.key === 'ssid')?.value ?? '';
   const historyCount = entry.historyCount ?? 0;
-  const subtitle = [template.title, entry.collection].filter(Boolean).join(' · ');
+  // "Passport" says more than "ID document"; "Other" doesn't.
+  const docType = entry.fields?.find((f) => f.key === 'docType')?.value;
+  const kindTitle =
+    kind === 'identity' && docType && docType !== 'other'
+      ? optionLabel('docType', docType)
+      : template.title;
+  const subtitle = [kindTitle, entry.collection].filter(Boolean).join(' · ');
+  const expiryMs = kind === 'identity' ? entryExpiryMs(entry) : null;
+  const fieldText = (key: string, value: string) => {
+    if (kind !== 'identity' || (key !== 'issued' && key !== 'expiry')) return optionLabel(key, value);
+    const date = formatIsoDay(value);
+    return key === 'expiry' && expiryMs !== null && expiryMs < Date.now()
+      ? `${date} · Expired`
+      : date;
+  };
 
   const activity: [string, string][] = (
     [
@@ -485,7 +548,7 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
       <FieldRow
         key={`field-${f.key}`}
         label={f.label}
-        value={optionLabel(f.key, f.value)}
+        value={fieldText(f.key, f.value)}
         mono={MONO_FIELD_KEYS.has(f.key)}
         onCopy={copyable ? () => copied(copyField(entry.id, f.key)) : undefined}
       />
@@ -626,6 +689,43 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
           </Section>
         ) : null}
 
+        {hasRecoveryCodes ? (
+          <Section
+            title={RECOVERY_CODES_LABEL}
+            footer={codesShown ? 'Tap a code to copy it. Mark it once you’ve used it.' : undefined}
+          >
+            <ListRow
+              key="toggle"
+              icon="ticket-outline"
+              title={codesShown ? codesLeft : 'Show recovery codes'}
+              onPress={() => void toggleField(RECOVERY_CODES_KEY)}
+              chevron={false}
+              disabled={isBusy}
+              trailing={
+                <Ionicons
+                  name={codesShown ? 'eye-off-outline' : 'eye-outline'}
+                  size={20}
+                  color={colors.textMuted}
+                />
+              }
+              accessibilityLabel={
+                codesShown ? `Hide recovery codes, ${codesLeft}` : 'Show recovery codes'
+              }
+            />
+            {recoveryCodes.map((item, index) => (
+              <RecoveryCodeRow
+                key={`code-${item.code}`}
+                index={index}
+                code={item.code}
+                used={item.used}
+                onCopy={copyRecoveryCode}
+                onToggle={markRecoveryCode}
+                disabled={isBusy}
+              />
+            ))}
+          </Section>
+        ) : null}
+
         {isWifi ? (
           <Section>
             {canJoinWifi ? (
@@ -686,6 +786,10 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
             </Text>
           </Section>
         ) : null}
+
+        {isPasskey ? null : (
+          <AttachmentsSection entryId={entry.id} files={entry.attachments} focused={isFocused} />
+        )}
 
         {historyCount > 0 ? (
           <Section>

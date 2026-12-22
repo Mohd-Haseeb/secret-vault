@@ -1,11 +1,17 @@
 /**
  * The decrypted backup payload and the metadata-only view the popup works with.
- * Parsing ports the app's src/backup/backupData.ts `parseBackupPayload`: one malformed entry
- * rejects the whole file, exactly like a restore on the phone.
+ * Parsing ports the app's src/backup/backupData.ts `parseBackupPayload`, but is stricter: one
+ * malformed entry rejects the whole file here, while a restore on the phone leaves it out and
+ * says so.
  */
 import { matchesWebHost, webDomains } from './sites';
 
 export type EntryField = { key: string; label: string; value: string };
+
+/** Password-health warnings, as in the app's src/types.ts. */
+export type HealthIssue = 'weak' | 'common' | 'reused' | 'old';
+
+const HEALTH_ISSUES: readonly HealthIssue[] = ['weak', 'common', 'reused', 'old'];
 
 export type VaultEntry = {
   id: string;
@@ -22,6 +28,8 @@ export type VaultEntry = {
   updatedAt: string;
   /** When the primary value last changed; falls back to createdAt (app rule). */
   passwordChangedAt?: string;
+  /** Health warnings dismissed on the phone; cleared when the password changes. */
+  healthIgnored?: HealthIssue[];
   /** Changed in this browser and not yet on the phone. */
   pending?: boolean;
   /** Non-secret template fields (card holder, SSID…). */
@@ -51,6 +59,7 @@ export type EntryKind =
   | 'apiKey'
   | 'sshKey'
   | 'bank'
+  | 'identity'
   | 'note'
   | 'secret'
   | 'passkey';
@@ -61,8 +70,9 @@ export const KINDS: Record<EntryKind, { title: string; primaryLabel: string }> =
   card: { title: 'Payment card', primaryLabel: 'Card number' },
   wifi: { title: 'Wi-Fi', primaryLabel: 'Password' },
   apiKey: { title: 'API key', primaryLabel: 'Key' },
-  sshKey: { title: 'SSH key', primaryLabel: 'Private key / recovery codes' },
+  sshKey: { title: 'SSH key', primaryLabel: 'Private key' },
   bank: { title: 'Bank account', primaryLabel: 'Account number / IBAN' },
+  identity: { title: 'ID document', primaryLabel: 'Document number' },
   note: { title: 'Secure note', primaryLabel: 'Note' },
   secret: { title: 'Other secret', primaryLabel: 'Secret value' },
   passkey: { title: 'Passkey', primaryLabel: 'Private key' },
@@ -116,6 +126,8 @@ function sanitizeEntry(raw: unknown): VaultEntry | null {
   }
   const hasTotp = s.hasTotp === true;
   const totp = isStr(raw.totp) && raw.totp ? raw.totp : null;
+  const ignored = strArray(s.healthIgnored);
+  const healthIgnored = HEALTH_ISSUES.filter((issue) => ignored?.includes(issue));
   return {
     id: s.id,
     label: s.label,
@@ -130,6 +142,7 @@ function sanitizeEntry(raw: unknown): VaultEntry | null {
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
     passwordChangedAt: optStr(s.passwordChangedAt),
+    ...(healthIgnored.length > 0 ? { healthIgnored } : {}),
     fields,
     // A code-only login (codeOnly with hasTotp) stores no password.
     secret: s.codeOnly === true && hasTotp ? '' : raw.secret,

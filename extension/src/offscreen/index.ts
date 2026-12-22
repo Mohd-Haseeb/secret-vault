@@ -1,21 +1,8 @@
-// Offscreen document, opened by the worker for one clipboard job: it asks for the job as soon
-// as it loads (no message to race with), does it and reports back; the worker then closes it.
-// A copy event handler sets the clipboard text (needs no selection or focus); writing without
-// a user gesture works because the extension has the clipboardWrite permission.
+// Offscreen document (Chrome), opened by the worker for one clipboard job: it asks for the job
+// as soon as it loads (no message to race with), does it and reports back; the worker then
+// closes it.
+import { writeWithCopyEvent as write } from '../shared/clipboardWrite';
 import type { ClipboardJob, OffscreenMessage } from '../shared/messages';
-
-function write(text: string): boolean {
-  const onCopy = (event: ClipboardEvent) => {
-    event.clipboardData?.setData('text/plain', text);
-    event.preventDefault();
-  };
-  document.addEventListener('copy', onCopy);
-  try {
-    return document.execCommand('copy');
-  } finally {
-    document.removeEventListener('copy', onCopy);
-  }
-}
 
 async function main() {
   const ask: OffscreenMessage = { target: 'worker', type: 'clipboard-job' };

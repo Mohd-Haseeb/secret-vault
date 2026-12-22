@@ -24,15 +24,19 @@ Per entry, read only when needed (reveal, copy, edit, autofill mirror, backup):
 - `fields.<id>`: secret template and custom hidden fields (CVV, PIN, SSH passphrase, custom hidden values, ...)
 - `totp.<id>`: otpauth URI
 - `history.<id>`: up to 10 previous primary values
+- `attkeys.<id>`: the AES keys of its attached files, by attachment id
 
-Also `local-secret-vault.autoBackupKey` (derived automatic-backup key, see AGENTS.md).
+Also `local-secret-vault.autoBackupKey` (derived automatic-backup key, see AGENTS.md) and
+`local-secret-vault.gate*` (vault password verifier, see `docs/VAULT_PASSWORD.md`).
+
+Attached files are ciphertext in `documentDirectory/.attachments/`, too large for secure storage.
 
 ### Secret metadata (index `local-secret-vault.index`, `SecretSummary` in `src/types.ts`)
 
 All fields after `updatedAt` are optional so older records keep loading:
 
 - `id`, `label`, `notes`, `tags`, `collection`, `pinned`, `createdAt`, `updatedAt`
-- `kind`: `login | card | wifi | apiKey | sshKey | bank | note | secret | passkey` (missing = inferred)
+- `kind`: `login | card | wifi | apiKey | sshKey | bank | identity | note | secret | passkey` (missing = inferred)
 - `deletedAt`: optional ISO timestamp when soft-deleted into Recently Deleted (`TrashScreen`, auto-purged after 30 days; excluded from active `entries`, autofill, passkey sync, search, and health checks)
 - `username`, `websites` (domains or Android package names), `appCerts`
   (package -> signing-cert SHA-256 hashes, "verified apps")
@@ -43,6 +47,8 @@ All fields after `updatedAt` are optional so older records keep loading:
   copy button copies the code, detail hides the password row, health skips it, and native
   autofill offers it for 2FA fields only (`hasPassword: false` in the native index; not mirrored
   to iOS)
+- `attachments`: id, name, type, size and date of attached files (never their keys)
+- `healthIgnored`: dismissed password-health warnings, cleared when the password changes
 - `passwordChangedAt`, `lastViewedAt`, `lastCopiedAt`, `lastAutofilledAt`
 
 The index drives list rendering, search, tag/collection filters, sorting and password
@@ -56,7 +62,9 @@ Stored separately from vault data, sanitized on load (`settingsStorage.ts`):
 - `clipboardTimeout` (15s, 45s, 90s; default 45s)
 - `requireAuthOnReveal` (default on)
 - `blockScreenshots` (default on)
-- `autofillEnabled` (default off), `autofillCopyTotp` (on), `autofillOfferSave` (on)
+- `autofillEnabled` (default off), `autofillCopyTotp` (on), `autofillOfferSave` (on),
+  `autofillCards` (off, Android)
+- `expiryReminders` (default off)
 - `autoBackupEnabled` (default off; onboarding turns it on for new installs)
 
 Other AsyncStorage data: `local-secret-vault.autoBackupStatus` (no secrets) and `ui.*` flags
@@ -100,7 +108,7 @@ Responsibilities:
   holds the parsed file only in a ref (`previewImport` / `commitImport`)
 - `src/backup/` + `src/vault/autoBackupController.ts` + `src/vault/useAutoBackup.ts`:
   encrypted backup format (v1 PBKDF2-SHA256 600k and v2 Argon2id + AES-256-GCM), automatic backups
-  (dirty flag, 45 s debounce, on background, newest 5 kept) into a SAF folder (Android) or a
+  (dirty flag, 45 s debounce, on background, newest 5 and one older kept) into a SAF folder (Android) or a
   security-scoped bookmarked folder / `Documents/Backups` fallback (iOS)
 - `src/vault/passkeys.ts`: `passkey` entries mirrored to/from the native Credential Manager (Android 14+)
   and AutoFill Credential Provider (iOS 17+) providers, including passkey replacement deduplication;
@@ -151,7 +159,8 @@ grace instead of locking under the "immediately" timeout.
 - `Backup` (manual export/restore with PBKDF2 v1 or Argon2id v2, automatic backups, orphaned-secret recovery),
   `Import` (other apps' exports including custom hidden fields and SSH/bank items), `Trash` (30-day Recently Deleted),
   `PasswordGenerator`, `PasswordHealth` (weak/common/reused/old passwords, expiring cards, old API keys),
-  `Duplicates`, `TotpScan` (2FA QR), `Onboarding` (first run)
+  `Duplicates`, `TotpScan` (2FA QR, Google Authenticator exports), `TotpImport` (review), `Onboarding`
+  (first run), `VaultPassword`, `MovePhone`, `EmergencySheet`
 
 ## Security notes
 

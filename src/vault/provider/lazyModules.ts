@@ -1,5 +1,6 @@
 import type * as BackupModule from '../../backup';
 import type * as ImportModule from '../../import';
+import type * as AttachmentFilesModule from '../../storage/attachmentFiles';
 import type * as WifiShareModule from '../../utils/wifiShare';
 import type * as WifiShareCleanupModule from '../../utils/wifiShareCleanup';
 
@@ -44,4 +45,17 @@ export function loadWifiShareCleanupModule(): typeof WifiShareCleanupModule {
 /** Removes shared Wi-Fi QR images if a share ever happened in this session. */
 export function clearWifiQrImagesIfLoaded(): void {
   if (wifiShareModule) void wifiShareModule.clearWifiQrImages();
+}
+
+let attachmentFilesModule: typeof AttachmentFilesModule | null = null;
+/** Attachment encryption and files: loaded on the first attachment, not at startup. */
+export function loadAttachmentFilesModule(): typeof AttachmentFilesModule {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  attachmentFilesModule ??= require('../../storage/attachmentFiles') as typeof AttachmentFilesModule;
+  return attachmentFilesModule;
+}
+
+/** Deletes decrypted copies made for viewing, if any attachment was opened in this session. */
+export function clearOpenedAttachmentsIfLoaded(): void {
+  if (attachmentFilesModule) void attachmentFilesModule.clearOpenedAttachments();
 }

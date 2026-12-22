@@ -59,8 +59,8 @@ export function useRevealActions(
   /** The primary value as revealed, or null (with an error status) when it can't be read. */
   const resolveRevealedValue = useCallback((id: string, stored: string | null) => {
     const entry = entriesRef.current.find((item) => item.id === id);
-    // An open Wi-Fi network has no stored value; that's not an error.
-    const value = stored ?? (entry && isOpenWifi(entry) ? '' : null);
+    // An open Wi-Fi network and a code-only login have no stored value; that's not an error.
+    const value = stored ?? (entry && (isOpenWifi(entry) || entry.codeOnly) ? '' : null);
     if (value === null) {
       setStatusMessage({
         tone: 'error',
@@ -89,15 +89,15 @@ export function useRevealActions(
   );
 
   const revealSecretBundle = useCallback(
-    async (id: string): Promise<SecretBundle | null> => {
+    async (id: string, options?: { strict?: boolean }): Promise<SecretBundle | null> => {
       if (!(await authorizeReveal(id))) {
         return null;
       }
       // One round trip after auth: value, secret fields and 2FA in parallel.
       const [stored, secretFields, totp] = await Promise.all([
-        loadProtectedSecretValue(id),
-        loadSecretFields(id),
-        loadTotpUri(id),
+        loadProtectedSecretValue(id, options),
+        loadSecretFields(id, options),
+        loadTotpUri(id, options),
       ]);
       const secret = resolveRevealedValue(id, stored);
       if (secret === null) {

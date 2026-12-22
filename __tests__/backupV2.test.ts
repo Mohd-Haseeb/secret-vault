@@ -233,14 +233,14 @@ describe('iOS bookmark backup folder and Documents guard', () => {
     ).toBe('ios-bookmark://icloud-1/SecretVault-auto-2026-12-02-1200.svbackup');
 
     mockDeleteIosBackupFile.mockResolvedValue(true);
-    const listing = [1, 2, 3, 4, 5, 6].map(
+    const listing = [1, 2, 3, 4, 5, 6, 7].map(
       (d) => `ios-bookmark://icloud-1/SecretVault-auto-2026-12-0${d}-1200.svbackup`,
     );
     const kept = await rotateAutoBackups(listing, []);
-    expect(kept).toHaveLength(5);
-    expect(mockDeleteIosBackupFile).toHaveBeenCalledWith(
-      'ios-bookmark://icloud-1/SecretVault-auto-2026-12-01-1200.svbackup',
-    );
+    expect(kept).toHaveLength(6);
+    expect(mockDeleteIosBackupFile.mock.calls).toEqual([
+      ['ios-bookmark://icloud-1/SecretVault-auto-2026-12-02-1200.svbackup'],
+    ]);
   });
 
   it('falls back to Documents/Backups/ when native picker is unavailable and guards paths strictly', async () => {
@@ -282,17 +282,17 @@ describe('iOS bookmark backup folder and Documents guard', () => {
     expect(fs.readDirectoryAsync).toHaveBeenLastCalledWith('file:///docs/Backups/');
 
     // Tracked refs with the old container path are rotated at today's path.
-    const tracked = [1, 2, 3, 4, 5, 6].map((d) => ({
+    const tracked = [1, 2, 3, 4, 5, 6, 7].map((d) => ({
       uri: `${stale}SecretVault-auto-2026-11-0${d}-1200.svbackup`,
       name: `SecretVault-auto-2026-11-0${d}-1200.svbackup`,
     }));
     const kept = await rotateAutoBackups([], tracked);
     expect(kept.map((file) => file.uri)).toEqual(
-      [6, 5, 4, 3, 2].map((d) => `file:///docs/Backups/SecretVault-auto-2026-11-0${d}-1200.svbackup`),
+      [7, 6, 5, 4, 3, 1].map((d) => `file:///docs/Backups/SecretVault-auto-2026-11-0${d}-1200.svbackup`),
     );
     const del = (require('expo-file-system/legacy') as { deleteAsync: jest.Mock }).deleteAsync;
     expect(del).toHaveBeenCalledWith(
-      'file:///docs/Backups/SecretVault-auto-2026-11-01-1200.svbackup',
+      'file:///docs/Backups/SecretVault-auto-2026-11-02-1200.svbackup',
       { idempotent: true },
     );
   });

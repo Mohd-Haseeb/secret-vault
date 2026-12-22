@@ -1,10 +1,13 @@
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, configure, render, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
 import React from 'react';
 import { AccessibilityInfo, AppState, AppStateStatus } from 'react-native';
 import { SecretDraft, SecretSummary, VaultSettings } from '../src/types';
 import { useVault, VaultProvider } from '../src/vault/VaultProvider';
+
+// Suites run in parallel; the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 5000 });
 
 const mockLoadVaultSettings = jest.fn();
 const mockSaveVaultSettings = jest.fn();

@@ -11,10 +11,14 @@ describe('withBackupExclusions', () => {
       }
     }
     expect(plugin.PREF_FILES).toEqual(
-      expect.arrayContaining(['SecureStore', 'secret_vault_autofill', 'secret_vault_autofill_plain', 'secret_vault_clipboard']),
+      expect.arrayContaining(['SecureStore', 'secret_vault_autofill', 'secret_vault_autofill_plain', 'secret_vault_clipboard', 'secret_vault_gate', 'secret_vault_reminders']),
     );
     expect(ext).toMatch(/<cloud-backup>[\s\S]*RKStorage[\s\S]*<\/cloud-backup>/);
     expect(ext).toMatch(/<device-transfer>[\s\S]*SecureStore[\s\S]*<\/device-transfer>/);
+    // Attached files are useless without their keys, which never leave the phone.
+    for (const xml of [full, ...ext.split('<device-transfer>')]) {
+      expect(xml).toContain('<exclude domain="file" path=".attachments"/>');
+    }
     expect(full).not.toContain('<include');
   });
 

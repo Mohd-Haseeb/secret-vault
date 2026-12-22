@@ -12,6 +12,8 @@ import type { AutoBackupFileRef } from '../storage/autoBackupStorage';
 
 /** Newest auto backups kept in the folder; older ones matching the auto name are deleted. */
 export const AUTO_BACKUP_KEEP = 5;
+/** One more is kept: the oldest up to this much older than the newest. */
+const AUTO_BACKUP_OLDER_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTO_PREFIX = 'SecretVault-auto-';
 /** `SecretVault-auto-YYYY-MM-DD-HHmm.svbackup`, optionally with the " (1)" a provider adds on a name clash. */
 const AUTO_NAME = /^SecretVault-auto-\d{4}-\d{2}-\d{2}-\d{4}( \(\d+\))?\.svbackup$/;
@@ -48,6 +50,12 @@ export function compareAutoBackupNewestFirst(
   const [bTime, bCopy] = autoBackupSortKey(b.name);
   if (aTime !== bTime) return aTime < bTime ? 1 : -1;
   return bCopy - aCopy;
+}
+
+/** When a backup was made, from its name (local time). */
+function autoBackupTime(name: string): number {
+  const [y, m, d, time] = autoBackupSortKey(name)[0].split('-');
+  return new Date(+y, +m - 1, +d, +time.slice(0, 2), +time.slice(2)).getTime();
 }
 
 /** The file name a (possibly percent-encoded SAF document) URI ends with; '' when unknowable. */
@@ -226,7 +234,9 @@ export async function writeAutoBackupFile(
 }
 
 /**
- * Deletes all but the newest `keep` auto backups. Only files named like an auto
+ * Deletes all but the newest `keep` auto backups and one older one. Five quick changes after
+ * something went missing (a partial restore, a repair) would otherwise push out every backup that
+ * still had it. Only files named like an auto
  * backup (from the folder listing) or written by this app (tracked) are ever
  * candidates; nothing else in the folder is touched. Returns the files kept.
  */
@@ -252,7 +262,14 @@ export async function rotateAutoBackups(
   }
   const sorted = [...byUri.values()].sort(compareAutoBackupNewestFirst);
   const kept = sorted.slice(0, keep);
-  for (const old of sorted.slice(keep)) {
+  const rest = sorted.slice(keep);
+  if (rest.length > 0) {
+    const oldestAllowed = autoBackupTime(sorted[0].name) - AUTO_BACKUP_OLDER_MS;
+    const older = rest.filter((file) => autoBackupTime(file.name) >= oldestAllowed).pop() ?? rest[0];
+    kept.push(older);
+    rest.splice(rest.indexOf(older), 1);
+  }
+  for (const old of rest) {
     try {
       if (isIosBookmark(old.uri)) {
         const deleted = await deleteIosBackupFile?.(old.uri);

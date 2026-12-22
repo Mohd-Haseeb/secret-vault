@@ -19,7 +19,9 @@ so they can be pasted by hand today or uploaded by a tool later.
 | Release notes (versionCode 9) | `changelogs/9.txt` | 500 |
 
 The listing must match the app. Passkeys are left out of the description until they are verified
-on a device (`docs/PASSKEYS.md`); add them then.
+on a device (`docs/PASSKEYS.md`); add them then. The same goes for the features added on 2026-12-22
+(vault password, attached files, card autofill, reminders, Google Authenticator import, moving to a
+new phone): see `docs/ROADMAP.md`.
 
 ## Store settings
 
@@ -53,7 +55,8 @@ on a device (`docs/PASSKEYS.md`); add them then.
     questions (encryption in transit, deletion requests) are skipped when nothing is collected.
   - If you later add anything that sends data (crash reporting, sync), redo this form first.
 - **Permissions:** none need a declaration form. The release build requests `CAMERA` (2FA QR
-  scanning), `USE_BIOMETRIC` / `USE_FINGERPRINT`, `VIBRATE`, `DETECT_SCREEN_CAPTURE` and
+  scanning), `USE_BIOMETRIC` / `USE_FINGERPRINT`, `VIBRATE`, `DETECT_SCREEN_CAPTURE`,
+  `POST_NOTIFICATIONS` and `RECEIVE_BOOT_COMPLETED` (expiry reminders) and
   `ACCESS_NETWORK_STATE` (from a library; there's no `INTERNET`). Autofill and Credential Manager
   providers need no declaration. Don't add `QUERY_ALL_PACKAGES`, exact alarms or storage
   permissions: each needs a declaration Play may reject.
@@ -90,7 +93,7 @@ Screenshots are real captures from the Dev variant with fictional demo data, fra
    at the top of `compose.py` (phone: list, detail with password and 2FA code revealed,
    generator, 2FA codes, password health after a check, Wi-Fi "Share network", import, backup).
 5. Tablet: `adb shell wm size 1600x2560 && adb shell wm density 320`, **force-stop and reopen the
-   app** (text measured before a density change stays clipped, see Known issues), capture
+   app** (the fix for clipped text after a density change needs a device check, see Known issues), capture
    `tab-01-list`, `tab-02-detail`, `tab-03-codes`, then `adb shell wm size reset && adb shell wm
    density reset`.
 6. `python3 scripts/store-assets/compose.py raw/` rewrites everything under
@@ -98,12 +101,11 @@ Screenshots are real captures from the Dev variant with fictional demo data, fra
 
 ## Known issues found while capturing (Pixel 10 Pro, Dev build round 11)
 
-- **Clipped text after a display change.** After a density / font-size change while the app is
-  open (Display size, desktop windowing), text measured before the change stays clipped:
-  section headers read "PINN 2" and "ALL 1", and the empty vault title read "Your vault is". A
-  cold start fixes it. `withDesktopWindowing` declares the config changes, but React Native
-  doesn't re-measure existing text nodes. Likely fix: remount the screen tree when
-  `PixelRatio.get()` or `fontScale` changes (keep navigation state).
+- **Clipped text after a display change (fixed 2026-12-22, needs a device check).** After a
+  density / font-size change while the app was open (Display size, desktop windowing), text
+  measured before the change stayed clipped: section headers read "PINN 2" and "ALL 1". React
+  Native doesn't re-measure existing text nodes, so `DisplayRemount` now remounts the screens and
+  keeps the navigation state. A screen with typed input stays clipped until it is closed.
 - **Backup restore (fixed 2026-12-08, needs a device check).** Restore and "Check file without
   restoring" failed on every file on Android and iOS: `decryptBackup` passed the GCM tag to
   expo-crypto as a base64 string, which the native `fromParts` rejects, and the error was

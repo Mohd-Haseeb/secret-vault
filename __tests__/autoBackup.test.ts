@@ -137,16 +137,16 @@ describe('auto backup crypto and files', () => {
     );
   });
 
-  it('rotation keeps the newest 5 auto files and never touches other files', async () => {
+  it('rotation keeps the newest 5 auto files, one older, and never touches other files', async () => {
     mockFs.clear();
     const names = [1, 2, 3, 4, 5, 6, 7].map((m) => `SecretVault-auto-2026-12-0${m}-1200.svbackup`);
     for (const n of names) mockFs.set(docUri(n), 'x');
     mockFs.set(docUri('secret-vault-2026-12-01.svbackup'), 'manual');
     mockFs.set(docUri('photos.zip'), 'other');
     const kept = await rotateAutoBackups([...mockFs.keys()], []);
-    expect(kept.map((f) => f.name)).toEqual(names.slice(2).reverse());
-    expect(backupFiles()).toHaveLength(5);
-    expect(mockFs.has(docUri(names[0]))).toBe(false);
+    expect(kept.map((f) => f.name)).toEqual([...names.slice(2).reverse(), names[0]]);
+    expect(backupFiles()).toHaveLength(6);
+    expect(mockFs.has(docUri(names[0]))).toBe(true);
     expect(mockFs.has(docUri(names[1]))).toBe(false);
     expect(mockFs.has(docUri('secret-vault-2026-12-01.svbackup'))).toBe(true);
     expect(mockFs.has(docUri('photos.zip'))).toBe(true);
@@ -154,16 +154,34 @@ describe('auto backup crypto and files', () => {
 
   it('rotation also handles providers whose URIs hide file names via tracked files', async () => {
     mockFs.clear();
-    const tracked = [1, 2, 3, 4, 5, 6].map((m) => ({
+    const tracked = [1, 2, 3, 4, 5, 6, 7].map((m) => ({
       uri: `content://provider/doc/${m}`,
       name: `SecretVault-auto-2026-12-0${m}-1200.svbackup`,
     }));
     for (const t of tracked) mockFs.set(t.uri, 'x');
     mockFs.set('content://provider/doc/other', 'keep me');
     const kept = await rotateAutoBackups([...mockFs.keys()], tracked);
-    expect(kept).toHaveLength(5);
-    expect(mockFs.has('content://provider/doc/1')).toBe(false);
+    expect(kept).toHaveLength(6);
+    expect(mockFs.has('content://provider/doc/1')).toBe(true);
+    expect(mockFs.has('content://provider/doc/2')).toBe(false);
     expect(mockFs.has('content://provider/doc/other')).toBe(true);
+  });
+
+  it('many quick backups never push out the older one, until it is over a month old', async () => {
+    mockFs.clear();
+    const name = (day: string, time: string) => `SecretVault-auto-2026-${day}-${time}.svbackup`;
+    mockFs.set(docUri(name('11-20', '0900')), 'complete');
+    for (let minute = 10; minute < 30; minute += 1) {
+      mockFs.set(docUri(name('12-03', `12${minute}`)), 'partial');
+      await rotateAutoBackups([...mockFs.keys()], []);
+    }
+    expect(backupFiles()).toHaveLength(6);
+    expect(mockFs.get(docUri(name('11-20', '0900')))).toBe('complete');
+
+    mockFs.set(docUri(name('12-25', '0900')), 'x');
+    await rotateAutoBackups([...mockFs.keys()], []);
+    expect(mockFs.has(docUri(name('11-20', '0900')))).toBe(false);
+    expect(backupFiles()).toHaveLength(6);
   });
 });
 
@@ -337,7 +355,7 @@ describe('AutoBackupController', () => {
     await c.init();
     await setUp(c);
     clock += 120_000;
-    readResult = { ok: false, unreadable: 1 };
+    readResult = { ok: false, unreadable: 1, firstUnreadable: 'Bank' };
     c.markDirty();
     expect(await c.run()).toBe(false);
     expect(backupFiles()).toHaveLength(1);
@@ -377,17 +395,19 @@ describe('AutoBackupController', () => {
     c.dispose();
   });
 
-  it('keeps only the newest 5 files across runs, leaving other files alone', async () => {
+  it('keeps the newest 5 files and the first one across runs, leaving other files alone', async () => {
     mockFs.set(docUri('notes.txt'), 'mine');
     const c = make();
     await c.init();
     await setUp(c);
-    for (let i = 0; i < 6; i += 1) {
+    const [first] = backupFiles();
+    for (let i = 0; i < 8; i += 1) {
       clock += 2 * 60_000;
       c.markDirty();
       expect(await c.run()).toBe(true);
     }
-    expect(backupFiles()).toHaveLength(5);
+    expect(backupFiles()).toHaveLength(6);
+    expect(backupFiles()).toContain(first);
     expect(mockFs.has(docUri('notes.txt'))).toBe(true);
     c.dispose();
   });

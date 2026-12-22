@@ -11,8 +11,13 @@ import { Platform, View } from 'react-native';
 import { motion, useReducedMotion } from './src/components/ui/motion';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import BottomOverlays from './src/components/BottomOverlays';
+import {
+  RemountOnDisplayChange,
+  RemountScreensOnDisplayChange,
+} from './src/components/app/DisplayRemount';
 import { setDiagnosticRouteProvider } from './src/diagnostics/log';
 import VaultLockOverlay from './src/components/VaultLockOverlay';
+import VaultPasswordPrompt from './src/components/VaultPasswordPrompt';
 import PendingSaveSheet from './src/components/app/PendingSaveSheet';
 import OnboardingGate from './src/onboarding/OnboardingGate';
 import { linking } from './src/navigation/linking';
@@ -38,6 +43,10 @@ const loadTotpScan = () => require('./src/screens/TotpScanScreen').default;
 const loadSecretDetail = () => require('./src/screens/SecretDetailScreen').default;
 const loadSecretEditor = () => require('./src/screens/SecretEditorScreen').default;
 const loadOnboarding = () => require('./src/screens/onboarding/OnboardingScreen').default;
+const loadVaultPassword = () => require('./src/screens/VaultPasswordScreen').default;
+const loadTotpImport = () => require('./src/screens/TotpImportScreen').default;
+const loadMovePhone = () => require('./src/screens/MovePhoneScreen').default;
+const loadEmergencySheet = () => require('./src/screens/EmergencySheetScreen').default;
 const loadSettings = () => require('./src/screens/SettingsScreen').default;
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -126,136 +135,164 @@ function ThemedApp() {
           <StatusBar style={dark ? 'light' : 'dark'} />
           <View style={styles.container}>
             <LockAwareContent>
-              <Stack.Navigator
-                screenLayout={renderScreenLayout}
-                screenOptions={{
-                  // On iOS the system draws the Liquid Glass navigation bar;
-                  // a custom header background would switch it off.
-                  ...(Platform.OS === 'ios'
-                    ? { headerTransparent: false }
-                    : { headerStyle: { backgroundColor: colors.surface } }),
-                  headerTintColor: colors.text,
-                  headerTitleStyle: {
-                    color: colors.text,
-                    fontSize: textStyles.headline.fontSize,
-                    fontWeight: textStyles.headline.fontWeight,
-                  },
-                  headerShadowVisible: false,
-                  contentStyle: { backgroundColor: colors.background },
-                  animation: anim('slide_from_right'),
-                  animationDuration: motion.duration.screen,
-                  // Screens under the top one stop re-rendering on store changes
-                  // (the vault list recomputes search, sort and grouping on every
-                  // `entries` change) and catch up when they're focused again.
-                  freezeOnBlur: true,
-                }}
-              >
-                <Stack.Screen
-                  name="VaultList"
-                  component={VaultListScreen}
-                  options={{
-                    title: 'Vault',
-                    // Reached by reset from Onboarding: fade instead of sliding.
-                    animation: anim('fade'),
-                    headerLargeTitle: Platform.OS === 'ios',
-                    headerLargeTitleShadowVisible: false,
-                    headerLargeTitleStyle: {
+              <RemountScreensOnDisplayChange navigationRef={navigationRef}>
+                <Stack.Navigator
+                  screenLayout={renderScreenLayout}
+                  screenOptions={{
+                    // On iOS the system draws the Liquid Glass navigation bar;
+                    // a custom header background would switch it off.
+                    ...(Platform.OS === 'ios'
+                      ? { headerTransparent: false }
+                      : { headerStyle: { backgroundColor: colors.surface } }),
+                    headerTintColor: colors.text,
+                    headerTitleStyle: {
                       color: colors.text,
-                      fontSize: textStyles.largeTitle.fontSize,
-                      fontWeight: textStyles.largeTitle.fontWeight,
+                      fontSize: textStyles.headline.fontSize,
+                      fontWeight: textStyles.headline.fontWeight,
                     },
+                    headerShadowVisible: false,
+                    contentStyle: { backgroundColor: colors.background },
+                    animation: anim('slide_from_right'),
+                    animationDuration: motion.duration.screen,
+                    // Screens under the top one stop re-rendering on store changes
+                    // (the vault list recomputes search, sort and grouping on every
+                    // `entries` change) and catch up when they're focused again.
+                    freezeOnBlur: true,
                   }}
-                />
-                <Stack.Screen
-                  name="SecretDetail"
-                  getComponent={loadSecretDetail}
-                  // Not frozen: its lockVersion effect must clear revealed
-                  // values at lock time even while the editor is on top.
-                  options={{ title: 'Secret', freezeOnBlur: false }}
-                />
-                <Stack.Screen
-                  name="SecretEditor"
-                  getComponent={loadSecretEditor}
-                  options={({ route }) => ({
-                    // Not frozen: clears a shown/generated password on lock
-                    // while the 2FA scanner is on top.
-                    freezeOnBlur: false,
-                    title: route.params?.draft?.id
-                      ? 'Edit'
-                      : `New ${
-                          ENTRY_TEMPLATES[route.params?.draft?.kind ?? route.params?.kind ?? 'login']
-                            .title
-                        }`,
-                  })}
-                />
-                <Stack.Screen
-                  name="Settings"
-                  getComponent={loadSettings}
-                  options={{ title: 'Settings' }}
-                />
-                <Stack.Screen
-                  name="TotpScan"
-                  getComponent={loadTotpScan}
-                  options={{
-                    title: 'Scan 2FA QR code',
-                    animation: anim('slide_from_bottom'),
-                    ...(Platform.OS === 'ios' ? { presentation: 'modal' as const } : null),
-                  }}
-                />
-                <Stack.Screen
-                  name="PasswordGenerator"
-                  getComponent={loadPasswordGenerator}
-                  options={{ title: 'Generator', animation: anim('slide_from_bottom') }}
-                />
-                <Stack.Screen
-                  name="PasswordHealth"
-                  getComponent={loadPasswordHealth}
-                  options={{ title: 'Password health' }}
-                />
-                <Stack.Screen
-                  name="Duplicates"
-                  getComponent={loadDuplicates}
-                  options={{ title: 'Duplicate logins' }}
-                />
-                <Stack.Screen
-                  name="Backup"
-                  getComponent={loadBackup}
-                  // Not frozen: clears typed backup passwords on lock.
-                  options={{ title: 'Backup & restore', freezeOnBlur: false }}
-                />
-                <Stack.Screen
-                  name="Import"
-                  getComponent={loadImport}
-                  // Not frozen: drops its preview state on lock.
-                  options={{
-                    title: 'Import passwords',
-                    animation: anim('fade_from_bottom'),
-                    freezeOnBlur: false,
-                  }}
-                />
-                <Stack.Screen
-                  name="BrowserChanges"
-                  getComponent={loadBrowserChanges}
-                  // Not frozen: clears a typed backup password on lock.
-                  options={{ title: 'Changes from Chrome', freezeOnBlur: false }}
-                />
-                <Stack.Screen
-                  name="Trash"
-                  getComponent={loadTrash}
-                  options={{ title: 'Recently deleted' }}
-                />
-                <Stack.Screen
-                  name="Onboarding"
-                  getComponent={loadOnboarding}
-                  options={{ headerShown: false, gestureEnabled: false, animation: anim('fade') }}
-                />
-              </Stack.Navigator>
+                >
+                  <Stack.Screen
+                    name="VaultList"
+                    component={VaultListScreen}
+                    options={{
+                      title: 'Vault',
+                      // Reached by reset from Onboarding: fade instead of sliding.
+                      animation: anim('fade'),
+                      headerLargeTitle: Platform.OS === 'ios',
+                      headerLargeTitleShadowVisible: false,
+                      headerLargeTitleStyle: {
+                        color: colors.text,
+                        fontSize: textStyles.largeTitle.fontSize,
+                        fontWeight: textStyles.largeTitle.fontWeight,
+                      },
+                    }}
+                  />
+                  <Stack.Screen
+                    name="SecretDetail"
+                    getComponent={loadSecretDetail}
+                    // Not frozen: its lockVersion effect must clear revealed
+                    // values at lock time even while the editor is on top.
+                    options={{ title: 'Secret', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="SecretEditor"
+                    getComponent={loadSecretEditor}
+                    options={({ route }) => ({
+                      // Not frozen: clears a shown/generated password on lock
+                      // while the 2FA scanner is on top.
+                      freezeOnBlur: false,
+                      title: route.params?.draft?.id
+                        ? 'Edit'
+                        : `New ${
+                            ENTRY_TEMPLATES[route.params?.draft?.kind ?? route.params?.kind ?? 'login']
+                              .title
+                          }`,
+                    })}
+                  />
+                  <Stack.Screen
+                    name="Settings"
+                    getComponent={loadSettings}
+                    options={{ title: 'Settings' }}
+                  />
+                  <Stack.Screen
+                    name="TotpScan"
+                    getComponent={loadTotpScan}
+                    options={{
+                      title: 'Scan 2FA QR code',
+                      animation: anim('slide_from_bottom'),
+                      ...(Platform.OS === 'ios' ? { presentation: 'modal' as const } : null),
+                    }}
+                  />
+                  <Stack.Screen
+                    name="TotpImport"
+                    getComponent={loadTotpImport}
+                    // Not frozen: drops the scanned accounts on lock.
+                    options={{ title: 'Import 2FA codes', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="VaultPassword"
+                    getComponent={loadVaultPassword}
+                    // Not frozen: clears typed passwords on lock.
+                    options={{ title: 'Vault password', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="MovePhone"
+                    getComponent={loadMovePhone}
+                    // Not frozen: drops the transfer code on lock.
+                    options={{ title: 'Move to a new phone', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="EmergencySheet"
+                    getComponent={loadEmergencySheet}
+                    options={{ title: 'Emergency sheet' }}
+                  />
+                  <Stack.Screen
+                    name="PasswordGenerator"
+                    getComponent={loadPasswordGenerator}
+                    options={{ title: 'Generator', animation: anim('slide_from_bottom') }}
+                  />
+                  <Stack.Screen
+                    name="PasswordHealth"
+                    getComponent={loadPasswordHealth}
+                    options={{ title: 'Password health' }}
+                  />
+                  <Stack.Screen
+                    name="Duplicates"
+                    getComponent={loadDuplicates}
+                    options={{ title: 'Duplicate logins' }}
+                  />
+                  <Stack.Screen
+                    name="Backup"
+                    getComponent={loadBackup}
+                    // Not frozen: clears typed backup passwords on lock.
+                    options={{ title: 'Backup & restore', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="Import"
+                    getComponent={loadImport}
+                    // Not frozen: drops its preview state on lock.
+                    options={{
+                      title: 'Import passwords',
+                      animation: anim('fade_from_bottom'),
+                      freezeOnBlur: false,
+                    }}
+                  />
+                  <Stack.Screen
+                    name="BrowserChanges"
+                    getComponent={loadBrowserChanges}
+                    // Not frozen: clears a typed backup password on lock.
+                    options={{ title: 'Changes from Chrome', freezeOnBlur: false }}
+                  />
+                  <Stack.Screen
+                    name="Trash"
+                    getComponent={loadTrash}
+                    options={{ title: 'Recently deleted' }}
+                  />
+                  <Stack.Screen
+                    name="Onboarding"
+                    getComponent={loadOnboarding}
+                    options={{ headerShown: false, gestureEnabled: false, animation: anim('fade') }}
+                  />
+                </Stack.Navigator>
+              </RemountScreensOnDisplayChange>
               <OnboardingGate navigationRef={navigationRef} />
               <BottomOverlays navigationRef={navigationRef} />
               <PendingSaveSheet navigationRef={navigationRef} />
+              <VaultPasswordPrompt />
             </LockAwareContent>
             {/* Outside LockAwareContent so it stays reachable by screen readers. */}
-            <VaultLockOverlay />
+            <RemountOnDisplayChange>
+              <VaultLockOverlay />
+            </RemountOnDisplayChange>
           </View>
         </NavigationContainer>
   );

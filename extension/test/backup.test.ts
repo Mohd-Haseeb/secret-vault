@@ -54,6 +54,17 @@ describe('backup files written by the app', () => {
     expect(a).not.toBe(c);
   });
 
+  it('opens files from app versions that wrote the encrypted bytes as an object', async () => {
+    const file = JSON.parse(fixture('manual-v1.svbackup'));
+    file.data = JSON.parse(JSON.stringify(base64ToBytes(file.data)));
+    const opened = await openWithPassword(JSON.stringify(file, null, 2), PASSWORD);
+    expect(opened.payload.entries).toHaveLength(6);
+    expect(await code(decryptBackup(JSON.stringify(file), 'wrong password!'))).toBe('wrong-password');
+    for (const data of [{}, [1], null, { ...file.data, 0: 256 }, { ...file.data, x: 1 }]) {
+      expect(await code(decryptBackup(JSON.stringify({ ...file, data }), PASSWORD))).toBe('invalid-format');
+    }
+  });
+
   it('treats tampered data as a wrong password (GCM tag check)', async () => {
     const file = JSON.parse(fixture('manual-v1.svbackup'));
     const data = base64ToBytes(file.data);

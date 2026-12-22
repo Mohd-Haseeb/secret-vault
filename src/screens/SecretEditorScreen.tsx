@@ -19,6 +19,7 @@ import { getAppSigningCertHashes, type LaunchableApp } from '../../modules/vault
 import StrengthMeter from '../components/app/StrengthMeter';
 import AppPickerSheet from '../components/entry/AppPickerSheet';
 import CustomFieldsEditor from '../components/entry/CustomFieldsEditor';
+import EditorRecoveryCodes from '../components/entry/EditorRecoveryCodes';
 import EditorOrganizeSection from '../components/entry/EditorOrganizeSection';
 import EditorTotpSection from '../components/entry/EditorTotpSection';
 import EditorWebsitesSection from '../components/entry/EditorWebsitesSection';
@@ -64,7 +65,9 @@ import { layout } from '../theme';
 import { makeStyles, useTheme } from '../theming';
 import { EntryField, EntryKind, PasswordOptions, SecretDraft } from '../types';
 import { VaultState } from '../vault/contract';
+import { formatIsoDay, parseIsoDay } from '../vault/expiry';
 import { generatePassphrase, PassphraseOptions } from '../vault/passphrase';
+import { RECOVERY_CODES_KEY, RECOVERY_CODES_LABEL } from '../vault/recoveryCodes';
 import { ENTRY_TEMPLATES, TemplateFieldSpec } from '../vault/templates';
 import { useVaultActions, useVaultState } from '../vault/VaultProvider';
 import {
@@ -85,6 +88,14 @@ type InputRef = React.ComponentRef<typeof TextInput>;
 const SCROLL_MARGIN = 96;
 
 const MONO_FIELD_KEYS = new Set(['publicKey', 'fingerprint', 'routing', 'keyId']);
+
+/** Typing eight digits is enough for a date: "20310405" becomes "2031-04-05". */
+const dashDate = (value: string) => value.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
+
+const dateHint = (value: string) => {
+  if (parseIsoDay(value)) return formatIsoDay(value);
+  return value.length >= 8 ? 'Use YYYY-MM-DD to show it as a date. It’s saved as typed.' : undefined;
+};
 
 const keyboardFor = (k?: TemplateFieldSpec['keyboard']) =>
   k === 'number-pad' ? 'number-pad' : k === 'numbers-and-punctuation' ? 'numbers-and-punctuation' : 'default';
@@ -314,7 +325,14 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
   const template = ENTRY_TEMPLATES[draft.kind] ?? ENTRY_TEMPLATES.secret;
   const isPasskey = draft.kind === 'passkey';
   const templateFieldKeys = useMemo(() => new Set(template.fields.map((f) => f.key)), [template]);
-  const templateSecretKeys = useMemo(() => new Set(template.secretFields.map((f) => f.key)), [template]);
+  const templateSecretKeys = useMemo(
+    () =>
+      new Set([
+        ...template.secretFields.map((f) => f.key),
+        ...(template.kind === 'login' ? [RECOVERY_CODES_KEY] : []),
+      ]),
+    [template],
+  );
 
   const droppedOnKindChange = useMemo(() => {
     if (draft.kind === 'passkey') return false;
@@ -430,7 +448,13 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         ...current,
         kind,
         fields: [...seededFields, ...customFields],
-        secretFields: [...seededSecretFields, ...customSecretFields],
+        // Kept while switching types, so going back to Login doesn't lose them; a save as
+        // another type leaves them out.
+        secretFields: [
+          ...seededSecretFields,
+          ...customSecretFields,
+          ...current.secretFields.filter((f) => f.key === RECOVERY_CODES_KEY),
+        ],
       };
     });
     setShowPassword(false);
@@ -539,6 +563,18 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
     animateNextLayout('expand');
     updateDraft('tags', tagList.filter((t) => t !== tag).join(', '));
   };
+
+  const setRecoveryCodes = (value: string) =>
+    setDraft((current) => ({
+      ...current,
+      secretFields: value
+        ? setFieldValue(
+            current.secretFields,
+            { key: RECOVERY_CODES_KEY, label: RECOVERY_CODES_LABEL },
+            value,
+          )
+        : current.secretFields.filter((f) => f.key !== RECOVERY_CODES_KEY),
+    }));
 
   const removeTotp = () => {
     haptics.selection();
@@ -665,8 +701,11 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
           : { ...c, fields: setFieldValue(c.fields, spec, v) },
       );
 
+    const isDate = draft.kind === 'identity' && (spec.key === 'issued' || spec.key === 'expiry');
+
     if (spec.options) {
-      const current = value || spec.options[0].value;
+      // An ID saved without a type shows none, rather than claiming "Passport".
+      const current = value || (spec.key === 'docType' ? '' : spec.options[0].value);
       return (
         <View key={spec.key} style={styles.optionField}>
           <Text style={styles.fieldLabel}>{spec.label}</Text>
@@ -689,12 +728,16 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
         label={spec.label}
         error={spec.key === 'ssid' && draft.kind === 'wifi' ? ssidError : null}
         placeholder={spec.placeholder ?? (secure ? 'Optional' : undefined)}
+        helper={isDate ? dateHint(value) : undefined}
         value={value}
-        onChangeText={update}
+        onChangeText={isDate ? (v: string) => update(dashDate(v)) : update}
         secureToggle={secure}
         mono={secure || MONO_FIELD_KEYS.has(spec.key)}
-        keyboardType={keyboardFor(spec.keyboard)}
-        autoCapitalize={spec.key === 'holder' || spec.key === 'bankName' ? 'words' : 'none'}
+        // Android has no digits-and-dash keyboard; the dashes are added for the user.
+        keyboardType={isDate && Platform.OS === 'android' ? 'number-pad' : keyboardFor(spec.keyboard)}
+        autoCapitalize={
+          spec.key === 'holder' || spec.key === 'bankName' || spec.key === 'issuer' ? 'words' : 'none'
+        }
         autoCorrect={false}
         spellCheck={false}
         accessibilityLabel={spec.label}
@@ -716,7 +759,7 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
       ref={secretRef}
       label={template.primaryLabel}
       error={secretError}
-      placeholder={draft.kind === 'sshKey' ? 'Paste private key or recovery codes' : 'Write your note'}
+      placeholder={draft.kind === 'sshKey' ? 'Paste private key' : 'Write your note'}
       value={draft.secret}
       onChangeText={(value) => updateDraft('secret', value)}
       multiline
@@ -910,6 +953,13 @@ const SecretEditorScreen: React.FC<Props> = ({ navigation, route }) => {
             onRemoveTotp={removeTotp}
             onScanQr={() => navigation.navigate('TotpScan')}
             onStartManual={() => setTotpManual(true)}
+          />
+        ) : null}
+
+        {draft.kind === 'login' ? (
+          <EditorRecoveryCodes
+            value={getFieldValue(draft.secretFields, RECOVERY_CODES_KEY)}
+            onChange={setRecoveryCodes}
           />
         ) : null}
 

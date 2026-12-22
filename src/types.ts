@@ -9,6 +9,7 @@ export type EntryKind =
   | 'apiKey'
   | 'sshKey'
   | 'bank'
+  | 'identity'
   | 'note'
   | 'secret'
   | 'passkey';
@@ -22,6 +23,19 @@ export type EntryField = {
   key: string;
   label: string;
   value: string;
+};
+
+/**
+ * A file attached to an entry. The bytes are encrypted on disk with a key of their own (kept in
+ * secure storage, never here); this is only what the list needs to show it.
+ */
+export type AttachmentMeta = {
+  id: string;
+  name: string;
+  mime: string;
+  /** Size of the original file in bytes. */
+  size: number;
+  addedAt: string;
 };
 
 export type SecretSummary = {
@@ -76,6 +90,13 @@ export type SecretSummary = {
    * "New" marker. Not secret; optional and additive (not part of backups).
    */
   needsReview?: boolean;
+  /** Files attached to this entry (metadata only). Optional, additive. */
+  attachments?: AttachmentMeta[];
+  /**
+   * Password-health warnings the user dismissed for this entry. Cleared when the password
+   * changes. Optional, additive.
+   */
+  healthIgnored?: HealthIssue[];
   /**
    * Soft-deleted timestamp (ISO). Present only while the entry is in Recently Deleted
    * (Trash); omitted on active entries. Purged permanently after 30 days.
@@ -133,7 +154,7 @@ export type TotpParams = {
   account?: string;
 };
 
-export type HealthIssue = 'weak' | 'reused' | 'old';
+export type HealthIssue = 'weak' | 'common' | 'reused' | 'old';
 
 export type PasswordHealthReport = {
   generatedAt: string;
@@ -148,7 +169,7 @@ export type PasswordHealthReport = {
   old: { id: string; changedAt: string }[];
   /** Logins with websites but no 2FA secret stored (informational). */
   withoutTotp: string[];
-  /** Payment cards that are expired or expiring within 60 days. */
+  /** Payment cards (60 days ahead) and ID documents (180 days) that are expired or expiring. */
   expiringCards?: { id: string; expiry: string; expired: boolean }[];
   /** API keys whose secret has not been rotated for over a year. */
   oldApiKeys?: { id: string; changedAt: string }[];
@@ -167,6 +188,12 @@ export type BackupImportResult = {
   skippedExisting: number;
   /** Imported entries whose label collided and were renamed. */
   renamed: number;
+  /** Attached files left out: missing or damaged in the backup. */
+  filesFailed: number;
+  /** Attached files left out: over the limit for all files together. */
+  filesOverLimit: number;
+  /** Entries left out because they are damaged in the backup; absent when there are none. */
+  entriesDamaged?: number;
 };
 
 export type SortMode = 'updated' | 'alphabetical' | 'created';
@@ -194,6 +221,53 @@ export type VaultSettings = {
    * existing users; onboarding turns it on for new installs.
    */
   autoBackupEnabled: boolean;
+  /**
+   * Opt-in: also copy payment cards (number, expiry, name, security code; never the PIN) into
+   * the native Android autofill store. Only matters while autofill is on. Default false.
+   */
+  autofillCards: boolean;
+  /** Opt-in: a local, value-free notification before cards and IDs expire. Default false. */
+  expiryReminders: boolean;
+};
+
+/**
+ * The optional vault password (docs/VAULT_PASSWORD.md). `unreadable`: the stored record couldn't
+ * be read, so the vault stays locked until a retry works.
+ */
+export type VaultGateStatus = {
+  password: 'off' | 'on' | 'unreadable';
+  /**
+   * `changed`: fingerprints or faces were added or removed since biometrics were turned on, so
+   * only the password works until they are turned on again.
+   */
+  biometrics: 'off' | 'on' | 'changed';
+  /** This phone has strong biometrics enrolled that could be turned on. */
+  biometricsAvailable: boolean;
+  /**
+   * iPhone only: the lock screen may offer to erase everything (many wrong tries, or an unreadable
+   * record). The Keychain outlives the app, so reinstalling wouldn't get a locked-out owner back in.
+   */
+  eraseOffered: boolean;
+};
+
+/** Outcome of typing the vault password. `waitMs` > 0: too many wrong tries, wait that long. */
+export type VaultPasswordResult = {
+  ok: boolean;
+  waitMs: number;
+  /** The change was made, but something around it (autofill) needs the user's attention. */
+  warning?: string;
+};
+
+/** An action is waiting for the vault password (VaultPasswordPrompt shows it). */
+export type VaultPasswordRequest = { id: number; message: string };
+
+/** One account from a Google Authenticator export, chosen for import. */
+export type TotpImportItem = {
+  params: TotpParams;
+  /** Add the code to this existing login; null creates a new code-only login. */
+  targetId: string | null;
+  /** Name for a new login. */
+  label: string;
 };
 
 /** Non-sensitive status of automatic backups (see src/vault/autoBackupController.ts). */

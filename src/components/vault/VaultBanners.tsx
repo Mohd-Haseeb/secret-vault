@@ -1,8 +1,11 @@
 import React from 'react';
 import { Platform, StyleProp, ViewStyle } from 'react-native';
+import type { SecretSummary } from '../../types';
 import { VaultState } from '../../vault/contract';
 import { backupStale } from '../../vault/backupReminder';
+import { entryExpiryMs, formatIsoDay } from '../../vault/expiry';
 import { useBackupReminder } from '../../vault/useBackupReminder';
+import { useDueReminders } from '../../vault/useDueReminders';
 import { formatRelativeTime } from '../../vault/vaultHelpers';
 import { useVaultState } from '../../vault/VaultProvider';
 import { Callout } from '../ui';
@@ -44,6 +47,27 @@ export function selectAutofillNeedsSetup({ autofill, settings }: VaultState): bo
   );
 }
 
+/** What a reminder was about, now that the vault is open and names may be shown. */
+export function dueBannerText(due: readonly SecretSummary[], nowMs: number): { title: string; body: string } {
+  const [first] = due;
+  if (due.length === 1) {
+    const expiry = entryExpiryMs(first);
+    if (expiry === null) {
+      return { title: `${first.label} is a year old`, body: 'Think about replacing this API key.' };
+    }
+    const date = formatIsoDay(first.fields?.find((f) => f.key === 'expiry')?.value.trim() ?? '');
+    return expiry < nowMs
+      ? { title: `${first.label} has expired`, body: `It was valid until ${date}.` }
+      : { title: `${first.label} expires soon`, body: `It’s valid until ${date}.` };
+  }
+  const more = due.length - 2;
+  const names =
+    more > 0
+      ? `${due[0].label}, ${due[1].label} and ${more} more`
+      : `${due[0].label} and ${due[1].label}`;
+  return { title: `${due.length} entries need a look`, body: `${names} expire soon or are due for a change.` };
+}
+
 type Props = {
   canNudge: boolean;
   nudgeDismissed: boolean | null;
@@ -53,6 +77,8 @@ type Props = {
   onOpenBackup: (section?: 'restore' | 'check') => void;
   onOpenSettings: () => void;
   onOpenBrowserChanges: () => void;
+  onOpenEntry: (id: string) => void;
+  onOpenHealth: () => void;
   style?: StyleProp<ViewStyle>;
 };
 
@@ -71,6 +97,7 @@ export function useVaultBannerState(
   const backupStaleSince = useVaultState(selectBackupStaleSince);
   const passwordReminder = useBackupReminder();
   const browserChangesTitle = useVaultState(selectBrowserChangesTitle);
+  const dueReminders = useDueReminders();
 
   const backupBroken = !!backupError;
   const backupNotSetUp =
@@ -82,6 +109,7 @@ export function useVaultBannerState(
     (!!browserChangesTitle ||
       backupBroken ||
       !!backupStaleSince ||
+      dueReminders.due.length > 0 ||
       passwordReminder.due ||
       backupNotSetUp ||
       showAutofillNudge);
@@ -91,6 +119,7 @@ export function useVaultBannerState(
     browserChangesTitle,
     backupError,
     backupStaleSince,
+    dueReminders,
     passwordReminder,
     backupNotSetUp,
     showAutofillNudge,
@@ -106,6 +135,8 @@ const VaultBanners: React.FC<Props> = ({
   onOpenBackup,
   onOpenSettings,
   onOpenBrowserChanges,
+  onOpenEntry,
+  onOpenHealth,
   style,
 }) => {
   const {
@@ -113,6 +144,7 @@ const VaultBanners: React.FC<Props> = ({
     browserChangesTitle,
     backupError,
     backupStaleSince,
+    dueReminders: { due, dismiss },
     passwordReminder,
     backupNotSetUp,
     showAutofillNudge,
@@ -155,6 +187,21 @@ const VaultBanners: React.FC<Props> = ({
         body={`Your last backup was ${formatRelativeTime(backupStaleSince, Date.now())}. Recent changes aren’t backed up yet.`}
         actionLabel="Open backups"
         onAction={() => onOpenBackup()}
+        style={style}
+      />
+    );
+  }
+
+  if (due.length > 0) {
+    const [only, ...others] = due;
+    return (
+      <Callout
+        tone="warning"
+        icon="calendar-outline"
+        {...dueBannerText(due, Date.now())}
+        actionLabel={others.length === 0 ? 'Open' : 'Open Password health'}
+        onAction={() => (others.length === 0 ? onOpenEntry(only.id) : onOpenHealth())}
+        onDismiss={dismiss}
         style={style}
       />
     );

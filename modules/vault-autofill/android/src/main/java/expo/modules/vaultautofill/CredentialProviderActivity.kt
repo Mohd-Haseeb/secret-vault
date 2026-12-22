@@ -27,9 +27,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AlertDialog
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
-import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
-import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.credentials.CreatePasswordRequest
@@ -78,11 +75,11 @@ class CredentialProviderActivity : FragmentActivity() {
   }
 
   /** What to do once the user is authenticated; built (and validated) in onCreate. */
-  private var onAuthenticated: (() -> Unit)? = null
+  private var pendingRun: (() -> Unit)? = null
   private var picker: AlertDialog? = null
   /** Set once device auth succeeded in this activity instance. Never saved: a recreated activity re-prompts. */
   private var authenticated = false
-  private lateinit var prompt: BiometricPrompt
+  private lateinit var authenticator: VaultAuthenticator
   private var isCreate = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -118,10 +115,10 @@ class CredentialProviderActivity : FragmentActivity() {
       null
     } ?: return // the plan already reported its own failure
 
-    onAuthenticated = plan.run
-    prompt = createPrompt()
+    pendingRun = plan.run
+    authenticator = VaultAuthenticator(this, ::onAuthenticated, ::cancelled)
     if (plan.needsAuth) {
-      authenticate(plan.subtitle)
+      authenticator.start(plan.subtitle)
     } else {
       try {
         plan.run()
@@ -169,35 +166,16 @@ class CredentialProviderActivity : FragmentActivity() {
     finish()
   }
 
-  private fun authenticate(subtitle: String) {
-    val info = BiometricPrompt.PromptInfo.Builder()
-      .setTitle("Secret Vault")
-      .setSubtitle(subtitle)
-      .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
-      .build()
-    prompt.authenticate(info)
+  private fun onAuthenticated() {
+    authenticated = true
+    val run = pendingRun ?: return cancelled()
+    pendingRun = null // one use
+    try {
+      run()
+    } catch (e: Exception) {
+      fail("Secret Vault could not complete the request")
+    }
   }
-
-  private fun createPrompt() = BiometricPrompt(
-    this,
-    ContextCompat.getMainExecutor(this),
-    object : BiometricPrompt.AuthenticationCallback() {
-      override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-        authenticated = true
-        val run = onAuthenticated ?: return cancelled()
-        onAuthenticated = null // one use
-        try {
-          run()
-        } catch (e: Exception) {
-          fail("Secret Vault could not complete the request")
-        }
-      }
-
-      override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-        cancelled()
-      }
-    },
-  )
 
   private fun appLabel(pkg: String): String = try {
     packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
@@ -628,6 +606,7 @@ class CredentialProviderActivity : FragmentActivity() {
 
   override fun onDestroy() {
     authenticated = false
+    if (::authenticator.isInitialized) authenticator.dismiss()
     picker?.setOnCancelListener(null)
     picker?.dismiss()
     picker = null

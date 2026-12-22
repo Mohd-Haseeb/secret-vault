@@ -22,7 +22,7 @@ import {
 } from '../../storage/vaultStorage';
 import type { SecretSummary } from '../../types';
 import { sanitizeAppCerts } from '../appCerts';
-import { createEmptyDraft, createSecretEntry, toSecretSummary } from '../vaultHelpers';
+import { createEmptyDraft, createSecretEntry, toSecretSummary, withListedAttachments } from '../vaultHelpers';
 import { warn } from './helpers';
 import { loadBackupModule } from './lazyModules';
 import type { VaultCore } from './types';
@@ -341,7 +341,10 @@ export function useBrowserChanges(
           }
           try {
             const summary = await applyOne(change);
-            setEntries((current) => [summary, ...current.filter((e) => e.id !== summary.id)]);
+            setEntries((current) => [
+              withListedAttachments(summary, current),
+              ...current.filter((e) => e.id !== summary.id),
+            ]);
             appliedIds.push(change.id);
           } catch (error) {
             warn('Failed to apply a change from Chrome', error);

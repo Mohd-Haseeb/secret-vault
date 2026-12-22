@@ -222,7 +222,7 @@ describe('Multi-select Batch Mode in VaultListScreen + Expanded PasswordHealthSc
     }
   });
 
-  it('PasswordHealthScreen renders Payment cards and Old API keys sections when present in report', async () => {
+  it('PasswordHealthScreen renders Cards and IDs and Old API keys sections when present in report', async () => {
     const cardEntry = makeEntry({
       id: 'c1',
       label: 'Visa Gold',
@@ -257,7 +257,7 @@ describe('Multi-select Batch Mode in VaultListScreen + Expanded PasswordHealthSc
     });
     expect(vaultMock.actions.analyzePasswordHealth).toHaveBeenCalledTimes(1);
 
-    expect(await screen.findByText('Payment cards · 1')).toBeTruthy();
+    expect(await screen.findByText('Cards and IDs · 1')).toBeTruthy();
     expect(screen.getByText('Visa Gold')).toBeTruthy();
     expect(screen.getByText('Expires 01/27')).toBeTruthy();
 

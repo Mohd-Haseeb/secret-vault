@@ -7,7 +7,7 @@ import android.view.View
 import android.view.autofill.AutofillId
 import androidx.annotation.RequiresApi
 
-class ParsedStructure(
+class ParsedStructure internal constructor(
   val usernameId: AutofillId?,
   /** Null on OTP-only forms. */
   val passwordId: AutofillId?,
@@ -15,6 +15,8 @@ class ParsedStructure(
   val otpId: AutofillId?,
   val webDomain: String?,
   val packageName: String?,
+  /** Payment card fields, which may sit beside a login or be the only thing on the form. */
+  internal val card: ParsedCard? = null,
 )
 
 @RequiresApi(Build.VERSION_CODES.O)
@@ -42,6 +44,14 @@ object StructureParser {
     val domain: String? = null,
   )
 
+  /** An editable field or drop-down as the card rules see it. */
+  private class CardCandidate(
+    val target: CardTargetField,
+    val node: CardNode,
+    val domain: String?,
+    val scheme: String?,
+  )
+
   /**
    * @param relaxed ignore visibility/enabled, for the structure delivered with a save request,
    * where the form may already be hidden.
@@ -49,11 +59,50 @@ object StructureParser {
   fun parse(structure: AssistStructure, relaxed: Boolean = false): ParsedStructure? {
     val fields = ArrayList<Field>()
     val domains = ArrayList<String>()
+    val candidates = ArrayList<CardCandidate>()
     for (i in 0 until structure.windowNodeCount) {
-      walk(structure.getWindowNodeAt(i).rootViewNode, fields, domains, relaxed)
+      walk(structure.getWindowNodeAt(i).rootViewNode, fields, domains, candidates, relaxed)
     }
-    val pwIndex = fields.indexOfFirst { it.password }
     val pkg = structure.activityComponent?.packageName
+    val roles = CardRules.form(candidates.map { it.node })
+    // A card's security code is often a password input: it must never be taken for a login
+    // password (or saved as one), nor for a one-time code.
+    val securityCodes = roles.filterValues { it == CardRole.CVC }.keys.map { candidates[it].target.id }.toSet()
+    val login = parseLogin(fields.filter { it.id !in securityCodes }, domains, pkg)
+    val card = cardOf(candidates, roles, domains, pkg) ?: return login
+    return ParsedStructure(
+      login?.usernameId, login?.passwordId, login?.otpId,
+      if (login != null) login.webDomain else card.webDomain, pkg, card,
+    )
+  }
+
+  private fun cardOf(
+    candidates: List<CardCandidate>,
+    roles: Map<Int, CardRole>,
+    domains: List<String>,
+    pkg: String?,
+  ): ParsedCard? {
+    val page = domains.firstOrNull()
+    fun host(domain: String?) = domain?.let { CredentialMatcher.normalizeHost(it) }
+    val hosts = candidates.map { host(it.domain) }
+    val anchor = CardRules.anchor(roles, hosts, host(page))?.let { candidates[it] } ?: return null
+    val scoped = CardRules.inScope(roles, hosts, host(page))
+    val targets = scoped.entries.sortedBy { it.key }.map { (index, role) ->
+      val t = candidates[index].target
+      CardTargetField(t.id, role, t.type, t.maxLength, t.hint, t.htmlType, t.options)
+    }
+    // Without a frame domain, a browser's page domain counts only when there is just one.
+    val single = pkg != null && pkg in KNOWN_BROWSERS && domains.map { host(it) }.distinct().size == 1
+    return ParsedCard(
+      targets,
+      anchor.domain ?: page.takeIf { single },
+      page,
+      insecure = anchor.scheme == "http" || candidates.any { it.domain == page && it.scheme == "http" },
+    )
+  }
+
+  private fun parseLogin(fields: List<Field>, domains: List<String>, pkg: String?): ParsedStructure? {
+    val pwIndex = fields.indexOfFirst { it.password }
     val distinctDomains = domains.map { CredentialMatcher.normalizeHost(it) }.distinct()
 
     // The domain a credential is matched against is the one of the frame that
@@ -97,14 +146,70 @@ object StructureParser {
     node: AssistStructure.ViewNode,
     out: MutableList<Field>,
     domains: MutableList<String>,
+    cards: MutableList<CardCandidate>,
     relaxed: Boolean,
     inherited: String? = null,
+    inheritedScheme: String? = null,
   ) {
     val own = node.webDomain?.takeIf { it.isNotBlank() }
     own?.let { domains.add(it) }
     val domain = own ?: inherited
+    val scheme = (if (Build.VERSION.SDK_INT >= 28) node.webScheme else null) ?: inheritedScheme
     classify(node, relaxed, domain)?.let { out.add(it) }
-    for (i in 0 until node.childCount) walk(node.getChildAt(i), out, domains, relaxed, domain)
+    cardCandidate(node, relaxed, domain, scheme)?.let { cards.add(it) }
+    for (i in 0 until node.childCount) walk(node.getChildAt(i), out, domains, cards, relaxed, domain, scheme)
+  }
+
+  private fun cardCandidate(
+    node: AssistStructure.ViewNode,
+    relaxed: Boolean,
+    domain: String?,
+    scheme: String?,
+  ): CardCandidate? {
+    val id = node.autofillId ?: return null
+    val type = node.autofillType
+    if (type != View.AUTOFILL_TYPE_TEXT && type != View.AUTOFILL_TYPE_LIST && type != View.AUTOFILL_TYPE_DATE) {
+      return null
+    }
+    if (!relaxed && (node.visibility != View.VISIBLE || !node.isEnabled)) return null
+    val html = node.htmlInfo
+    val tag = html?.tag?.lowercase()
+    val attrs = HashMap<String, String>()
+    html?.attributes?.forEach { attrs[it.first.lowercase()] = it.second }
+    val cls = node.inputType and InputType.TYPE_MASK_CLASS
+    val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+    if (type == View.AUTOFILL_TYPE_TEXT &&
+      !(node.className?.contains("EditText") == true || tag == "input" || tag == "textarea" || cls != 0)
+    ) return null
+
+    val htmlType = attrs["type"]?.lowercase().orEmpty()
+    val text = cls == InputType.TYPE_CLASS_TEXT
+    val card = CardNode(
+      hints = node.autofillHints?.toList() ?: emptyList(),
+      autocomplete = attrs["autocomplete"].orEmpty(),
+      names = listOfNotNull(
+        node.idEntry, node.hint, attrs["name"], attrs["id"], attrs["placeholder"], attrs["aria-label"],
+      ),
+      isEmail = htmlType == "email" || (
+        text && (
+          variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+          )
+        ),
+      isPassword = htmlType == "password" || (
+        text && (
+          variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+          )
+        ) || (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD),
+    )
+    val maxLength = (if (Build.VERSION.SDK_INT >= 28) node.maxTextLength else -1)
+      .takeIf { it > 0 } ?: attrs["maxlength"]?.toIntOrNull() ?: -1
+    val hint = listOfNotNull(attrs["placeholder"], node.hint, attrs["aria-label"]).joinToString(" ").lowercase()
+    val options = node.autofillOptions?.map { it.toString() } ?: emptyList()
+    // The role is filled in once the whole form is known.
+    val target = CardTargetField(id, CardRole.NUMBER, type, maxLength, hint, htmlType, options)
+    return CardCandidate(target, card, domain, scheme?.lowercase())
   }
 
   private fun classify(node: AssistStructure.ViewNode, relaxed: Boolean, domain: String?): Field? {

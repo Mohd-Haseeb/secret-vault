@@ -162,9 +162,14 @@ export type Theme = {
   textStyles: TextStyles;
 };
 
+export function createTheme(scheme: ColorScheme, colors: ThemeColors): Theme {
+  return { scheme, dark: scheme === 'dark', colors, textStyles: createTextStyles(colors) };
+}
+
+/** The Secret Vault (brand) themes. Android 12+ can swap in wallpaper colours: src/materialYou.ts. */
 export const themes: Record<ColorScheme, Theme> = {
-  dark: { scheme: 'dark', dark: true, colors: darkColors, textStyles: createTextStyles(darkColors) },
-  light: { scheme: 'light', dark: false, colors: lightColors, textStyles: createTextStyles(lightColors) },
+  dark: createTheme('dark', darkColors),
+  light: createTheme('light', lightColors),
 };
 
 /** Standard layout metrics (8 pt grid). */
@@ -194,7 +199,8 @@ export const tile = {
 export const MIN_TOUCH = 48;
 export const touchHitSlop = { top: 8, bottom: 8, left: 8, right: 8 } as const;
 
-const avatarPalette = [
+/** Monogram backgrounds; `onAvatar` must stay readable on each of them. */
+export const avatarPalette = [
   '#5b8def', '#e0766b', '#4fb99f', '#c58af0', '#e3a64b', '#5cb8e6', '#d96ba0', '#8fb84e',
 ];
 

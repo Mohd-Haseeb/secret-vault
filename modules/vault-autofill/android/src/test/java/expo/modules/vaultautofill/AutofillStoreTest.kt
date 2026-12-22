@@ -554,4 +554,117 @@ class AutofillStoreTest {
     assertEquals(listOf("pk-new"), store.listPasskeys().map { it.id })
     assertEquals(listOf<Byte>(4, 5, 6), store.getPasskeyPrivateKey("pk-new")!!.toList())
   }
+
+  // ---- payment cards ----
+
+  private fun card(id: String, number: String = "4111 1111 1111 1234", cvv: String = "987", revision: String = "r1") =
+    CardInput(id, "Card $id", number, "A Holder", "08/27", cvv, revision)
+
+  private fun enabled() = store.setEnabled(true)
+
+  @Test
+  fun cardsKeepOnlyTheLastFourInTheIndex() {
+    enabled()
+    store.replaceCards(listOf(card("c1"), card("c2", number = "5500-0000-0000-0004", cvv = "")))
+    val metas = store.listCards()
+    assertEquals(listOf("1234", "0004"), metas.map { it.last4 })
+    assertEquals(listOf(true, false), metas.map { it.hasCvv })
+    assertEquals("A Holder", metas[0].holder)
+    // The index never holds the number or code.
+    val index = String(cipher.decrypt(prefs.map["card_index"] as String), Charsets.UTF_8)
+    assertFalse(index.contains("411111") || index.contains("987"))
+    val secret = store.getCardSecret("c1")!!
+    assertEquals("4111111111111234", String(secret.number))
+    assertEquals("987", String(secret.cvv!!))
+    assertNull(store.getCardSecret("c2")!!.cvv)
+  }
+
+  @Test
+  fun listingCardsDecryptsNoNumber() {
+    enabled()
+    store.replaceCards(listOf(card("c1")))
+    // A damaged number blob isn't noticed until a fill asks for it.
+    prefs.map["card.c1"] = "damaged"
+    assertEquals(listOf("c1"), AutofillStore(prefs, plain, cipher).listCards().map { it.id })
+  }
+
+  @Test
+  fun aDamagedCardBlobDropsOnlyThatCard() {
+    enabled()
+    store.upsert(login("a"))
+    store.replaceCards(listOf(card("c1"), card("c2")))
+    prefs.map["card.c1"] = "damaged"
+    assertNull(store.getCardSecret("c1"))
+    assertEquals(listOf("c2"), store.listCards().map { it.id })
+    assertFalse(prefs.contains("card.c1"))
+    assertEquals(listOf("a"), store.listMeta().map { it.id })
+    assertTrue(store.needsResync())
+  }
+
+  @Test
+  fun aDamagedCardIndexDropsOnlyCards() {
+    enabled()
+    store.upsert(login("a"))
+    store.replaceCards(listOf(card("c1")))
+    prefs.map["card_index"] = "damaged"
+    val fresh = AutofillStore(prefs, plain, cipher)
+    assertTrue(fresh.listCards().isEmpty())
+    assertFalse(prefs.contains("card.c1"))
+    assertEquals(listOf("a"), fresh.listMeta().map { it.id })
+  }
+
+  @Test
+  fun unreadableCardsAreNotReportedAsNoneToTheApp() {
+    enabled()
+    store.replaceCards(listOf(card("c1")))
+    cipher.transientFailure = true
+    val fresh = AutofillStore(prefs, plain, cipher)
+    assertTrue(fresh.listCards().isEmpty())
+    assertThrows(ProviderException::class.java) { fresh.listCardsStrict() }
+    assertTrue(prefs.contains("card.c1"))
+  }
+
+  @Test
+  fun upsertAndRemoveKeepOtherCards() {
+    enabled()
+    store.replaceCards(listOf(card("c1"), card("c2")))
+    store.upsertCard(card("c1", number = "4000000000009999", revision = "r2"))
+    assertEquals("9999", store.listCards().first { it.id == "c1" }.last4)
+    assertEquals("r2", store.listCards().first { it.id == "c1" }.revision)
+    store.removeCard("c1")
+    assertEquals(listOf("c2"), store.listCards().map { it.id })
+    assertFalse(prefs.contains("card.c1"))
+    // A card without a number is not kept.
+    store.upsertCard(card("c2", number = " "))
+    assertTrue(store.listCards().isEmpty())
+  }
+
+  @Test
+  fun nothingIsStoredWhileAutofillIsOff() {
+    store.upsertCard(card("c1"))
+    assertThrows(IllegalStateException::class.java) { store.replaceCards(listOf(card("c1"))) }
+    assertTrue(prefs.map.keys.none { it.startsWith("card") })
+  }
+
+  @Test
+  fun cardWipeLeavesLoginsAndFailsLoudly() {
+    enabled()
+    store.upsert(login("a"))
+    store.replaceCards(listOf(card("c1")))
+    prefs.failCommits = true
+    assertThrows(IllegalStateException::class.java) { store.clearCards() }
+    prefs.failCommits = false
+    store.clearCards()
+    assertTrue(prefs.map.keys.none { it.startsWith("card") })
+    assertEquals(listOf("a"), store.listMeta().map { it.id })
+  }
+
+  @Test
+  fun turningAutofillOffWipesCards() {
+    enabled()
+    store.replaceCards(listOf(card("c1")))
+    store.clear()
+    assertTrue(prefs.map.isEmpty())
+    assertTrue(store.listCards().isEmpty())
+  }
 }

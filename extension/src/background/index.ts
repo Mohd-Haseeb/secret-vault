@@ -1,5 +1,5 @@
 /**
- * Service worker: the only place the key and the decrypted vault exist. Answers requests from
+ * Service worker (Firefox: background page): the only place the key and the decrypted vault exist. Answers requests from
  * the extension's own pages (popup, manager, unlock window); content scripts (in-page
  * suggestions, only when the user turned them on) get a small, separate set of requests
  * answered for their own frame only. No network: the CSP sets connect-src 'none'.
@@ -501,7 +501,8 @@ chrome.idle.onStateChanged.addListener((state) => {
 const MENU_FILL = 'secret-vault-fill';
 
 async function setUp() {
-  await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+  // Firefox has no access levels: there, content scripts can't reach session storage anyway.
+  await chrome.storage.session.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
   await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({ id: MENU_FILL, title: 'Fill from Secret Vault', contexts: ['editable'] });
   await syncInlineScript().catch(() => undefined);

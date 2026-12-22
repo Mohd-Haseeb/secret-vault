@@ -34,13 +34,16 @@ backup) and need clear step-by-step guidance for that.
   white). Status colours (`success`, `warning`, `error`, `info`) only for meaning. Light accent is
   `#426f00`: it reaches 4.5:1 as text on all three surfaces (the contrast test checks accent and
   status colours as text, the unselected switch outline, and `onAvatar` on every avatar colour).
+  On Android 12+ the accent and surfaces come from the wallpaper instead (`src/materialYou.ts`,
+  Settings → Appearance → Use wallpaper colours, on by default); status hues stay, and the same
+  contrast rules apply (`__tests__/materialYou.test.tsx`).
   Floating surfaces get a soft shadow on light only (the FAB at 0.22 opacity, solid toasts and the
   undo banner via `GlassSurface solid`); dark stays flat.
 - **Theming pattern** (`src/theming.tsx`): never import colours or text styles from
   `src/theme.ts` into a component. Declare styles with
   `const useStyles = makeStyles(({ colors, textStyles }) => ({ ... }))` at module level and call
   `const styles = useStyles()` at the top of the component (before any early return); read
-  inline colours with `const { colors, dark } = useTheme()`. Styles are built once per scheme.
+  inline colours with `const { colors, dark } = useTheme()`. Styles are built once per theme object.
   Blur/glass tints follow `dark`. Exceptions: things drawn over the camera use
   `themes.dark.colors` (the preview is dark in both themes); QR codes stay black on white.
   The choice is applied with `Appearance.setColorScheme`, so Android dialogs (`values-night`

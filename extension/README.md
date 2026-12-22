@@ -1,6 +1,6 @@
-# Secret Vault for Chrome
+# Secret Vault for Chrome and Firefox
 
-A Chrome extension that gives you the passwords from the Secret Vault phone app in the
+A browser extension (Chrome, and Firefox 149 or later) that gives you the passwords from the Secret Vault phone app in the
 browser, without a server, an account or any network access. It opens the app's encrypted
 backup file (`.svbackup`). Logins you add or edit in the browser go back to the phone as an
 encrypted changes file (`.svchanges`), which the app applies after you review them. The phone
@@ -49,7 +49,8 @@ then pick the same folder in the extension with write access.
   - With that permission, cards can also be filled into the card frames of Stripe, Braintree
     and Adyen.
 - **At rest (`chrome.storage.local`).**
-  - The backup file exactly as the app wrote it, still encrypted.
+  - The backup file as the app wrote it, still encrypted, without its attached files (they stay
+    on the phone).
   - The change log, encrypted with the vault key (AES-GCM).
   - The fingerprint-unlock record: the vault key wrapped with a key derived from the
     WebAuthn PRF output, plus the credential id and salt.
@@ -98,14 +99,32 @@ Node 22+.
 
 ```bash
 npm install
-npm run check      # typecheck, tests, build
+npm run check      # typecheck, tests, Chrome and Firefox builds
 npm run watch      # rebuild on change (inline source maps)
 npm run zip        # dist/ → secret-vault-extension.zip for the Chrome Web Store
+npm run build:firefox   # dist-firefox/
+npm run zip:firefox     # dist-firefox/ → secret-vault-extension-firefox.zip
 ```
 
 Load it in Chrome: `chrome://extensions` → Developer mode → **Load unpacked** → `dist/`.
 After a rebuild, press the reload button on the extension card: Chrome keeps running the
 old service worker until then.
+
+Load it in Firefox: `about:debugging` → This Firefox → **Load Temporary Add-on** →
+`dist-firefox/manifest.json`. Firefox removes it when it closes.
+
+### Firefox differences
+
+`scripts/manifest.mjs` derives the Firefox manifest from the Chrome one; the code is shared and
+detects features (`src/shared/browser.ts` has the few that can't be detected).
+
+- No folder access: pick the backup file again after each new backup, and save changes files as
+  downloads.
+- No fingerprint, face or PIN unlock: Firefox doesn't accept an extension's own origin in WebAuthn.
+- Extensions aren't told when the screen locks, so only the idle time locks the vault. The UI
+  says so.
+- The clipboard is cleared from the background page; there is no offscreen document.
+- Mozilla's add-on site asks for the source code with a bundled upload.
 
 ### Layout
 
@@ -172,6 +191,9 @@ changes format changes, regenerate the app's fixture with
     picks a login and fills it
   - fingerprint unlock with a virtual authenticator (PRF): set up, lock, unlock; a wrong PRF
     value is refused
+
+**Not yet tested in Firefox:** anything in a running browser. It builds, and `web-ext lint` reports
+no errors.
 
 **Not yet tested** (needs a person at a real Chrome):
 - filling on real sign-in pages and real payment forms (incl. Stripe frames)

@@ -1,7 +1,9 @@
 import * as SecureStore from 'expo-secure-store';
-import { EntryField, PasswordHistoryItem, SecretSummary } from '../types';
+import { AttachmentMeta, EntryField, PasswordHistoryItem, SecretSummary } from '../types';
 import { BULK_WRITE_CONCURRENCY, mapWithConcurrency } from '../utils/async';
 import { sanitizeAppCerts } from '../vault/appCerts';
+import { sanitizeAttachments } from '../vault/attachmentLimits';
+import { deleteAttachmentFiles } from './attachmentCleanup';
 
 const INDEX_KEY = 'local-secret-vault.index';
 /** Last-known-good copy: the same JSON as the index, written after it succeeded. */
@@ -79,6 +81,12 @@ function normalizeSecretSummary(entry: SecretSummary): SecretSummary {
   } else {
     delete normalized.deletedAt;
   }
+  const attachments = sanitizeAttachments(entry.attachments);
+  if (attachments) {
+    normalized.attachments = attachments;
+  } else {
+    delete normalized.attachments;
+  }
   return normalized;
 }
 
@@ -100,6 +108,11 @@ function totpKey(id: string): string {
 
 function historyKey(id: string): string {
   return `local-secret-vault.history.${normalizeId(id)}`;
+}
+
+/** The keys of one entry's attachments: `{ "<attachment id>": "<base64 key>" }`. */
+function attachmentKeysKey(id: string): string {
+  return `local-secret-vault.attkeys.${normalizeId(id)}`;
 }
 
 const STORE_OPTIONS = { keychainService: KEYCHAIN_SERVICE };
@@ -344,8 +357,15 @@ export async function saveSecretEntry(entry: PersistedSecret): Promise<void> {
 /**
  * Saves several entries with a single index write (backup import). The given
  * entries move to the front of the index, in the order given.
+ *
+ * An entry that is already stored keeps its stored file list: the caller's comes from a snapshot
+ * that may be older than a file added since. Only a restore or merge, which decides the list
+ * itself, passes `replaceAttachments`; otherwise only patchAttachments changes it.
  */
-export async function saveSecretEntries(entries: readonly PersistedSecret[]): Promise<void> {
+export async function saveSecretEntries(
+  entries: readonly PersistedSecret[],
+  options?: { replaceAttachments?: boolean },
+): Promise<void> {
   if (entries.length === 0) {
     return;
   }
@@ -358,9 +378,23 @@ export async function saveSecretEntries(entries: readonly PersistedSecret[]): Pr
 
     // Values first, index last: a crash never leaves an index entry without its secret.
     await mapWithConcurrency(entries, BULK_WRITE_CONCURRENCY, writeSecretValues);
+    const stored = new Map<string, AttachmentMeta[] | undefined>();
+    for (const item of raw) {
+      if (isSecretSummary(item) && ids.has(item.id)) stored.set(item.id, item.attachments);
+    }
+    const attachmentsOf = (entry: PersistedSecret) => {
+      if (!stored.has(entry.id)) return entry.attachments;
+      const kept = stored.get(entry.id);
+      return options?.replaceAttachments ? (entry.attachments ?? kept) : kept;
+    };
     // `others` came from the (normalized) cache; only the new entries need it.
     await writeRawIndex([
-      ...entries.map((entry) => normalizeSecretSummary(toIndexEntry(entry))),
+      ...entries.map((entry) =>
+        normalizeSecretSummary({
+          ...toIndexEntry(entry),
+          attachments: attachmentsOf(entry),
+        }),
+      ),
       ...others,
     ]);
   });
@@ -423,18 +457,39 @@ export async function updateSecretMetadata(
   });
 }
 
+/** Ids of every attachment listed by these index items (valid or not). */
+function attachmentIds(items: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    for (const file of sanitizeAttachments((item as SecretSummary | null)?.attachments) ?? []) {
+      ids.add(file.id);
+    }
+  }
+  return ids;
+}
+
 export async function deleteSecretEntry(id: string): Promise<void> {
   await withIndexLock(async () => {
     const raw = await readRawIndexStrict();
+    const removed = raw.filter((item) => isSecretSummary(item) && item.id === id);
+    const next = raw.filter((item) => !(isSecretSummary(item) && item.id === id));
+    // A crash while adding can leave a key without metadata: take those files too.
+    const files = attachmentIds(removed);
+    for (const fileId of Object.keys(await loadAttachmentKeys(id))) files.add(fileId);
     // Index first, values second: a crash in between leaves unreachable orphan keys,
     // never a listed entry without its value (a passkey without its key would make
     // every backup unrestorable). A failed key delete is retried by deleting again.
-    await writeRawIndex(raw.filter((item) => !(isSecretSummary(item) && item.id === id)));
+    await writeRawIndex(next);
     await Promise.all(
-      [secretKey(id), fieldsKey(id), totpKey(id), historyKey(id)].map((key) =>
+      [secretKey(id), fieldsKey(id), totpKey(id), historyKey(id), attachmentKeysKey(id)].map((key) =>
         SecureStore.deleteItemAsync(key, STORE_OPTIONS),
       ),
     );
+    if (files.size > 0) {
+      // A merge hands files to the kept entry before the others are deleted.
+      const stillUsed = attachmentIds(next);
+      await deleteAttachmentFiles([...files].filter((fileId) => !stillUsed.has(fileId)));
+    }
   });
 }
 
@@ -512,6 +567,93 @@ export async function loadPasswordHistory(
   } catch (error) {
     return onLoadError('Failed to load password history', error, [], options);
   }
+}
+
+export async function loadAttachmentKeys(
+  id: string,
+  options?: LoadOptions,
+): Promise<Record<string, string>> {
+  try {
+    const payload = await SecureStore.getItemAsync(attachmentKeysKey(id), STORE_OPTIONS);
+    if (!payload) return {};
+    const parsed = JSON.parse(payload) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Attachment keys are corrupt.');
+    }
+    return Object.fromEntries(
+      Object.entries(parsed).filter((pair): pair is [string, string] => typeof pair[1] === 'string'),
+    );
+  } catch (error) {
+    return onLoadError('Failed to load attachment keys', error, {}, options);
+  }
+}
+
+export async function saveAttachmentKeys(
+  id: string,
+  keys: Record<string, string>,
+): Promise<void> {
+  await setOrDelete(
+    attachmentKeysKey(id),
+    Object.keys(keys).length > 0 ? JSON.stringify(keys) : null,
+  );
+}
+
+/**
+ * Changes one entry's attachment list on top of what is stored now (never from a stale
+ * snapshot) and returns the new list. Throws for an unknown entry.
+ */
+export async function patchAttachments(
+  id: string,
+  update: (current: AttachmentMeta[]) => AttachmentMeta[],
+): Promise<AttachmentMeta[] | undefined> {
+  return withIndexLock(async () => {
+    const raw = await readRawIndexStrict();
+    let found = false;
+    let result: AttachmentMeta[] | undefined;
+    const next = raw.map((item) => {
+      if (!isSecretSummary(item) || item.id !== id) return item;
+      found = true;
+      const updated = normalizeSecretSummary({ ...item, attachments: update(item.attachments ?? []) });
+      result = updated.attachments;
+      return updated;
+    });
+    if (!found) {
+      throw new Error('Cannot change the attachments of an unknown secret.');
+    }
+    // The last good copy must list the same files, or a recovery from it would lose one.
+    lastCopyIds = null;
+    await writeRawIndex(next);
+    return result;
+  });
+}
+
+/**
+ * Every attachment id a file may still belong to, for the orphan sweep. Null when that can't be
+ * known for sure (unreadable, empty or partly malformed index, or a repair happened): then
+ * nothing must be deleted.
+ */
+export async function referencedAttachmentIds(): Promise<Set<string> | null> {
+  return withIndexLock(async () => {
+    for (const key of REPAIR_SNAPSHOT_KEYS) {
+      if (await SecureStore.getItemAsync(key, STORE_OPTIONS)) return null;
+    }
+    const raw = await readRawIndexStrict();
+    if (raw.length === 0 || !raw.every(isSecretSummary)) return null;
+    const ids = attachmentIds(raw);
+    const copy = await SecureStore.getItemAsync(INDEX_PREVIOUS_KEY, STORE_OPTIONS);
+    for (const fileId of attachmentIds(parseIndexPayload(copy) ?? [])) ids.add(fileId);
+    return ids;
+  }).catch((error) => {
+    console.warn('Failed to list the attachments in use', error);
+    return null;
+  });
+}
+
+/** Replaces only one entry's secret template fields (recovery code marks). */
+export async function saveSecretFields(id: string, fields: EntryField[]): Promise<void> {
+  await withIndexLock(() =>
+    setOrDelete(fieldsKey(id), fields.length > 0 ? JSON.stringify(fields) : null),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +780,32 @@ const REPAIR_SNAPSHOT_KEYS = [
   INDEX_CORRUPT_OLDER_KEY,
   INDEX_PREVIOUS_SAVED_KEY,
 ] as const;
+
+/**
+ * Deletes every entry with all its values, the index and its copies. Ids are taken from the text
+ * of each stored index, so one too damaged to parse still gives up its entries. Throws when an
+ * index can't be read at all, before anything is deleted.
+ */
+export async function eraseStoredEntries(): Promise<void> {
+  await withIndexLock(async () => {
+    const indexKeys = [...ORPHAN_SNAPSHOT_KEYS, INDEX_KEY];
+    const ids = new Set<string>();
+    for (const key of indexKeys) {
+      const payload = (await SecureStore.getItemAsync(key, STORE_OPTIONS)) ?? '';
+      for (const [, id] of payload.matchAll(/"id"\s*:\s*"([^"\\]+)"/g)) ids.add(id);
+    }
+    await mapWithConcurrency([...ids], BULK_WRITE_CONCURRENCY, async (id) => {
+      for (const keyOf of [secretKey, fieldsKey, totpKey, historyKey, attachmentKeysKey]) {
+        await SecureStore.deleteItemAsync(keyOf(id), STORE_OPTIONS);
+      }
+    });
+    // The index last: until then a second try still knows what to delete.
+    for (const key of indexKeys) await SecureStore.deleteItemAsync(key, STORE_OPTIONS);
+    cachedIndex = null;
+    lastCopyIds = null;
+    lastCopyAt = 0;
+  });
+}
 
 export type OrphanedSecretCandidate = {
   id: string;

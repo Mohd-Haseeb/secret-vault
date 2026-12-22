@@ -36,7 +36,8 @@ export const comparators: Record<ListSortMode, (a: SecretSummary, b: SecretSumma
 
 /**
  * Non-secret template fields worth searching: Wi-Fi network name, card holder,
- * API key id, SSH public key / fingerprint, bank name / routing, and a passkey's
+ * API key id, SSH public key / fingerprint, bank name / routing, an ID document's type and
+ * issuer, and a passkey's
  * site, service, account and app. Other passkey fields (credential id, user handle,
  * cert hash) are opaque and only add noise.
  */
@@ -48,6 +49,8 @@ const SEARCHABLE_FIELD_KEYS = new Set([
   'fingerprint',
   'bankName',
   'routing',
+  'docType',
+  'issuer',
   'rpId',
   'rpName',
   'userName',

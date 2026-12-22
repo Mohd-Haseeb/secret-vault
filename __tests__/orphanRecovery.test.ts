@@ -1,4 +1,4 @@
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, configure, render, waitFor } from '@testing-library/react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from 'expo-secure-store';
 import React from 'react';
@@ -9,6 +9,9 @@ import {
   scanOrphanedSecrets,
 } from '../src/storage/vaultStorage';
 import { useVault, VaultProvider } from '../src/vault/VaultProvider';
+
+// Suites run in parallel; the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 5000 });
 
 const mockStore = new Map<string, string>();
 const mockUpsertAutofillCredentials = jest.fn(async () => undefined);

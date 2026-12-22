@@ -46,7 +46,53 @@ describe('computeHealth', () => {
     expect(report.old.map((o) => o.id)).toEqual(['d']);
     expect(report.expiringCards).toEqual([{ id: 'card', expiry: '01/27', expired: false }]);
     expect(report.checkedCount).toBe(4);
-    expect(report.score).toBe(0);
+    // The old but strong, unshared password doesn't count against the score.
+    expect(report.score).toBe(25);
+  });
+
+  const login = (id: string, secret: string, extra: Record<string, unknown> = {}) =>
+    ({
+      id,
+      label: id,
+      kind: 'login',
+      websites: [],
+      fields: [],
+      secret,
+      totp: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      ...extra,
+    }) as unknown as VaultEntry;
+
+  it('honours warnings dismissed on the phone', () => {
+    const report = computeHealth(
+      [
+        login('a', 'Same-Strong-Passw0rd!x', { healthIgnored: ['reused'] }),
+        login('b', 'Same-Strong-Passw0rd!x'),
+        login('c', 'password1', { healthIgnored: ['common'] }),
+        login('d', 'aB3$eF', { healthIgnored: ['old', 'weak'], createdAt: '2020-01-01T00:00:00Z' }),
+      ],
+      Date.parse('2026-12-12T00:00:00Z'),
+    );
+    expect(report.reused).toEqual([['b']]);
+    expect(report.common).toEqual([]);
+    expect(report.weak).toEqual([]);
+    expect(report.old).toEqual([]);
+    expect(report.score).toBe(75);
+  });
+
+  it('warns about ID documents 180 days ahead and cards 60', () => {
+    const doc = (id: string, kind: 'card' | 'identity', expiry: string) =>
+      login(id, '', { kind, fields: [{ key: 'expiry', label: 'Expiry', value: expiry }] });
+    const report = computeHealth(
+      [
+        doc('soon', 'identity', '2027-05-30'),
+        doc('later', 'identity', '2027-08-01'),
+        doc('typo', 'identity', '2027-02-31'),
+        doc('card', 'card', '05/27'),
+      ],
+      Date.parse('2026-12-12T12:00:00Z'),
+    );
+    expect(report.expiringCards).toEqual([{ id: 'soon', expiry: '2027-05-30', expired: false }]);
   });
 });
 

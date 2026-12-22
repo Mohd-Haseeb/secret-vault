@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from 'react';
+import { Platform } from 'react-native';
 import {
   clearAutofillCredentials,
   disableAutofillService,
@@ -28,20 +29,22 @@ export function useAutofillActions(
   {
     entriesRef,
     settingsRef,
-    supportsAuthRef,
+    deviceAuthRef,
     settingsExcursionStartedAtRef,
     setStatusMessage,
     authenticateForAccess,
     ensureIndexLoaded,
+    gatePasswordOn,
   }: Pick<
     VaultCore,
     | 'entriesRef'
     | 'settingsRef'
-    | 'supportsAuthRef'
+    | 'deviceAuthRef'
     | 'settingsExcursionStartedAtRef'
     | 'setStatusMessage'
     | 'authenticateForAccess'
     | 'ensureIndexLoaded'
+    | 'gatePasswordOn'
   >,
   {
     isLoading,
@@ -137,7 +140,8 @@ export function useAutofillActions(
         // Persist "off" BEFORE wiping: a failed save must never leave the setting
         // stored as on with an empty native store (nothing would re-mirror it).
         const previous = settingsRef.current;
-        const off = { ...previous, autofillEnabled: false };
+        // Card filling goes with it: the wipe removes the cards, and turning it on again asks anew.
+        const off = { ...previous, autofillEnabled: false, autofillCards: false };
         try {
           await saveVaultSettings(off);
         } catch (error) {
@@ -164,16 +168,24 @@ export function useAutofillActions(
           });
           return true;
         }
-        applySettingsState({ ...settingsRef.current, autofillEnabled: false });
+        applySettingsState({ ...settingsRef.current, autofillEnabled: false, autofillCards: false });
         return false;
       }
 
-      if (!supportsAuthRef.current || !isAutofillSupported()) {
+      if (!deviceAuthRef.current || !isAutofillSupported()) {
         setStatusMessage({
           tone: 'error',
-          text: !supportsAuthRef.current
+          text: !deviceAuthRef.current
             ? 'Autofill needs a device screen lock or biometrics. Set one up first.'
             : 'Autofill is not available on this device or build.',
+        });
+        return false;
+      }
+      // The iOS extension can't ask for the vault password, only for the phone's passcode.
+      if (Platform.OS === 'ios' && gatePasswordOn()) {
+        setStatusMessage({
+          tone: 'error',
+          text: 'AutoFill isn’t available on iPhone while a vault password is set.',
         });
         return false;
       }
@@ -287,12 +299,13 @@ export function useAutofillActions(
       authenticateForAccess,
       discardAllPendingSaves,
       ensureIndexLoaded,
+      gatePasswordOn,
       getPendingSaveCount,
       refreshAutofillStatus,
       settingsRef,
       setStatusMessage,
       settlePendingSaves,
-      supportsAuthRef,
+      deviceAuthRef,
       syncNativePasskeys,
       updateSettings,
     ],

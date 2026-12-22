@@ -121,6 +121,8 @@ function applyUpdate(entry: VaultEntry, change: Extract<Change, { op: 'update' }
   if (s.password !== undefined && s.password !== entry.secret) {
     next.secret = s.password;
     next.passwordChangedAt = change.at;
+    // Dismissed health warnings were about the old password (app rule).
+    delete next.healthIgnored;
   }
   return next;
 }

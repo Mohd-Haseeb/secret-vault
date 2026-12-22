@@ -17,6 +17,9 @@ export const PENDING_SAVE_HOLD_ROUTES: readonly string[] = [
   'Import',
   'BrowserChanges',
   'TotpScan',
+  'TotpImport',
+  'MovePhone',
+  'VaultPassword',
   'Onboarding',
 ];
 
@@ -69,7 +72,7 @@ const PendingSaveSheet: React.FC<Props> = ({ navigationRef }) => {
   if (sessionLocked || !current) return null;
   // A modal would cover the Undo banner of a delete a moment ago.
   if (hasPendingUndo) return null;
-  // Not over the editor, backup/import flows, the scanner or onboarding.
+  // Not over typing, a scan or a file flow (the list above).
   if (routeName && PENDING_SAVE_HOLD_ROUTES.includes(routeName)) return null;
 
   const match = findPendingSaveMatch(current.id);

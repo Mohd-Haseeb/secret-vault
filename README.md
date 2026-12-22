@@ -13,19 +13,25 @@ are kept on-device as local app data.
 - Vault browsing: search, tag and collection/folder filters, sorting, pinned entries; a
   sidebar + grid layout on tablets and desktop windows
 - Entry templates: login, payment card, Wi-Fi (QR code, share as image, join on this phone),
-  API key, secure note, plain secret; passkeys appear as their own entries
+  API key, SSH key, bank account, ID document, secure note, plain secret; passkeys appear as their
+  own entries
+- Attached files on any entry (encrypted, included in backups), recovery codes on logins
+- Optional vault password, so the phone's PIN alone can't open the vault
 - Logins: username, websites/apps, password generator, strength meter
 - 2FA codes (scan the QR code), password history (last 10), password health check
-  (weak, reused, old), last viewed / copied / autofilled
+  (weak, common, reused; old ones for information), last viewed / copied / autofilled
 - Reveal, copy (clipboard auto-clear), edit, pin, delete with confirm + undo
 - Android autofill (opt-in): suggests matching logins in apps and websites (dropdown and
   keyboard suggestions), offers to save new logins, fills 2FA codes, and binds apps to their
-  signing certificate; every fill asks for your fingerprint or screen lock. In Chrome, also turn
+  signing certificate; every fill asks for your fingerprint or screen lock. Payment cards have
+  their own switch. In Chrome, also turn
   on Settings → Autofill services → "Autofill using another service" (the app links to it)
 - Passkeys and passwords in Android's sign-in sheet (Android 14+, with Autofill on)
 - Encrypted backup & restore, plus automatic encrypted backups to a folder you pick
 - Import from Chrome/Google, Apple Passwords, Bitwarden, 1Password, LastPass, KeePass(XC),
-  Proton Pass or a generic CSV
+  Proton Pass or a generic CSV; 2FA codes from Google Authenticator's export QR codes
+- Guided move to a new phone, printable emergency sheet
+- Opt-in reminders before cards and ID documents expire
 - Quick Settings tile and launcher shortcuts (Android), first-run onboarding
 - iOS AutoFill extension and Wi-Fi join behind build flags (see `app.config.js`)
 
@@ -37,8 +43,11 @@ Stored locally (`src/storage/settingsStorage.ts`):
 - clipboard clear timeout (15 s, 45 s, 90 s)
 - require auth on reveal
 - block screenshots
-- autofill on/off, copy 2FA code after autofill, offer to save new logins
+- autofill on/off, copy 2FA code after autofill, offer to save new logins, fill payment cards
 - automatic backups on/off
+- expiry reminders on/off
+- appearance: system, light or dark; wallpaper colours on Android 12+
+- vault password (kept in secure storage, not with the settings)
 
 ## Security model
 
@@ -120,7 +129,8 @@ secret-vault/
 ├── plugins/                config plugins (signing, no-network release, dialogs, iOS)
 ├── modules/vault-autofill/ local Expo module: Android autofill, passkeys, tile; iOS bridge
 ├── targets/autofill/       iOS AutoFill Credential Provider extension
-├── extension/              companion Chrome extension (its own npm project, see its README)
+├── modules/system-colors/  Android 12+ wallpaper colours
+├── extension/              companion Chrome and Firefox extension (its own npm project, see its README)
 ├── scripts/                local Android build script
 ├── docs/                   architecture, design, roadmap, release, passkeys
 ├── __tests__/              Jest tests
@@ -143,6 +153,5 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model and module m
 
 ## Backlog
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Main open items: on-device validation of the security
-features and passkeys, list filtering/sorting and screen tests, a recovery flow for a corrupt
-metadata index, and passkeys on iOS.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Main open items: on-device checks of the features marked
+unverified there, a first signed iOS build, and passkeys on iOS.

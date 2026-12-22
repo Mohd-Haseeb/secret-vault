@@ -1,7 +1,9 @@
+import { browserName, isFirefox, openShortcutSettings } from '../shared/browser';
 import {
   checkFolder,
   clearFolder,
   downloadChangesFile,
+  foldersSupported,
   loadFolder,
   newestBackup,
   requestFolderAccess,
@@ -19,7 +21,7 @@ import {
   type Settings,
   type Status,
 } from '../shared/messages';
-import { createDeviceUnlock, describeDeviceError, readDeviceUnlock } from '../shared/webauthn';
+import { createDeviceUnlock, describeDeviceError, deviceUnlockSupported, readDeviceUnlock } from '../shared/webauthn';
 import { formatDate, h, icon, mount, plural } from '../ui/dom';
 
 const root = document.getElementById('app') as HTMLElement;
@@ -38,7 +40,7 @@ let pendingError = '';
 let changes: ChangeSummary[] = [];
 let health: HealthView | null = null;
 
-const supportsFolders = typeof window.showDirectoryPicker === 'function';
+const supportsFolders = foldersSupported();
 
 function toast(text: string, tone: 'ok' | 'error' = 'ok') {
   toastEl.textContent = text;
@@ -77,6 +79,7 @@ async function refreshState() {
 async function render() {
   await refreshState();
   const scrollY = window.scrollY;
+  document.title = `Secret Vault for ${browserName()}`;
   mount(
     root,
     h(
@@ -86,7 +89,7 @@ async function render() {
       h(
         'div',
         null,
-        h('h1', null, 'Secret Vault for Chrome'),
+        h('h1', null, `Secret Vault for ${browserName()}`),
         h('p', { class: 'muted' }, 'Your phone vault in this browser. No network access, no account.'),
       ),
     ),
@@ -97,7 +100,7 @@ async function render() {
     loadSection(),
     syncSection(),
     settingsSection(status.settings),
-    status.hasVault ? deviceSection() : null,
+    status.hasVault && deviceUnlockSupported() ? deviceSection() : null,
     suggestionsSection(status.settings),
     aboutSection(),
     status.hasVault ? removeSection() : null,
@@ -443,13 +446,19 @@ function healthSection(view: HealthView) {
   if (r.weak.length) groups.push(group(`Weak (${r.weak.length})`, 'Short or simple.', list(r.weak.map((w) => w.id))));
   if (r.old.length) {
     const old = new Map(r.old.map((o) => [o.id, o.changedAt]));
-    groups.push(group(`Old (${r.old.length})`, 'Not changed for over a year.', list([...old.keys()], (id) => ` · since ${formatDate(old.get(id) ?? '')}`)));
+    groups.push(
+      group(
+        `Old (${r.old.length})`,
+        'Not changed for over a year. Fine if it’s strong and only used here.',
+        list([...old.keys()], (id) => ` · since ${formatDate(old.get(id) ?? '')}`),
+      ),
+    );
   }
   if (r.expiringCards.length) {
     groups.push(
       group(
-        `Cards expiring (${r.expiringCards.length})`,
-        'Expired or expiring within two months.',
+        `Cards and IDs expiring (${r.expiringCards.length})`,
+        'Expired, or expiring soon: cards within 60 days, ID documents within 180 days.',
         list(
           r.expiringCards.map((c) => c.id),
           (id) => {
@@ -551,38 +560,54 @@ function loadSection() {
       await render();
     });
 
-  const folderBlock = !supportsFolders
-    ? h('p', { class: 'muted small' }, "This browser can't use folders; load files one at a time instead.")
-    : folderName
-      ? h(
+  const fileBlock = [
+    h('button', { class: 'btn', on: { click: () => fileInput.click() } }, icon('file'), ' Choose backup file'),
+    fileInput,
+  ];
+  const title = status.hasVault ? 'Update from your phone' : 'Load your vault';
+
+  if (!supportsFolders) {
+    return section(
+      title,
+      h(
+        'p',
+        { class: 'muted small' },
+        `Choose a .svbackup file from Secret Vault → Backup. ${browserName()} can’t keep watching a folder, ` +
+          'so pick the file again after each new backup. Loading one replaces the copy in this browser.',
+      ),
+      ...fileBlock,
+    );
+  }
+
+  const folderBlock = folderName
+    ? h(
+        'div',
+        { class: 'stack' },
+        h('p', null, icon('folder'), ' ', h('strong', null, folderName), folderAccess === 'granted' ? '' : ' · needs permission this session'),
+        h(
           'div',
-          { class: 'stack' },
-          h('p', null, icon('folder'), ' ', h('strong', null, folderName), folderAccess === 'granted' ? '' : ' · needs permission this session'),
-          h(
-            'div',
-            { class: 'row' },
-            h('button', { class: 'btn', on: { click: () => void checkNow() } }, folderAccess === 'granted' ? 'Check for a newer backup' : 'Allow and check'),
-            h('button', { class: 'btn', on: { click: () => void chooseFolder() } }, 'Choose another folder'),
-            h('button', { class: 'btn quiet', on: { click: () => void stopFolder() } }, 'Stop using folder'),
-          ),
-        )
-      : h('button', { class: 'btn', on: { click: () => void chooseFolder() } }, icon('folder'), ' Choose backup folder');
+          { class: 'row' },
+          h('button', { class: 'btn', on: { click: () => void checkNow() } }, folderAccess === 'granted' ? 'Check for a newer backup' : 'Allow and check'),
+          h('button', { class: 'btn', on: { click: () => void chooseFolder() } }, 'Choose another folder'),
+          h('button', { class: 'btn quiet', on: { click: () => void stopFolder() } }, 'Stop using folder'),
+        ),
+      )
+    : h('button', { class: 'btn', on: { click: () => void chooseFolder() } }, icon('folder'), ' Choose backup folder');
 
   return section(
-    status.hasVault ? 'Update from your phone' : 'Load your vault',
+    title,
     h('h3', null, 'Your automatic backup folder (recommended)'),
     h(
       'p',
       { class: 'muted small' },
       'Choose the folder your phone saves automatic backups to, once it is synced to this computer. ' +
         'When you unlock, the newest backup loads by itself, and changes you make here go back through the same folder. ' +
-        'Chrome asks to let Secret Vault edit files there: it only ever writes its own changes file.',
+        `${browserName()} asks to let Secret Vault edit files there: it only ever writes its own changes file.`,
     ),
     folderBlock,
     h('h3', null, 'Or a backup file'),
     h('p', { class: 'muted small' }, 'Any .svbackup file from Secret Vault → Backup. Loading one replaces the copy in this browser.'),
-    h('button', { class: 'btn', on: { click: () => fileInput.click() } }, icon('file'), ' Choose backup file'),
-    fileInput,
+    ...fileBlock,
   );
 }
 
@@ -602,7 +627,14 @@ function syncSection() {
       h('li', null, 'Install Syncthing on this computer and on your phone (on Android: “Syncthing-Fork”). It is free and open source.'),
       h('li', null, 'Pair the two devices (scan the QR code it shows) and share one folder between them, for example “SecretVault”.'),
       h('li', null, 'On your phone: Secret Vault → Backup → Automatic backups → choose that folder.'),
-      h('li', null, 'Here: “Choose backup folder” above → the same folder on this computer.'),
+      h(
+        'li',
+        null,
+        supportsFolders
+          ? 'Here: “Choose backup folder” above → the same folder on this computer.'
+          : 'Here: “Choose backup file” above → the newest file in that folder, again after each new backup. ' +
+              'Save the changes file into the same folder to send your edits back.',
+      ),
     ),
     h(
       'p',
@@ -637,7 +669,7 @@ function settingsSection(settings: Settings) {
       'Lock after',
       settings.autoLockMinutes,
       AUTO_LOCK_CHOICES,
-      (m) => (m === 0 ? 'Only when Chrome closes' : m >= 60 ? `${m / 60} hour${m === 60 ? '' : 's'} without use` : `${m} minutes without use`),
+      (m) => (m === 0 ? `Only when ${browserName()} closes` : m >= 60 ? `${m / 60} hour${m === 60 ? '' : 's'} without use` : `${m} minutes without use`),
       (v) => void saveSettings({ autoLockMinutes: v }),
     ),
     select(
@@ -653,13 +685,20 @@ function settingsSection(settings: Settings) {
       settings.copyTotpAfterFill,
       (on) => void saveSettings({ copyTotpAfterFill: on }),
     ),
-    h('p', { class: 'muted small' }, 'Secret Vault also locks when your computer locks and when Chrome closes.'),
+    h(
+      'p',
+      { class: 'muted small' },
+      // Firefox doesn't tell extensions that the computer's screen locked.
+      isFirefox()
+        ? 'Secret Vault also locks when Firefox closes. Firefox can’t tell it when your computer locks, so keep a lock time set.'
+        : 'Secret Vault also locks when your computer locks and when Chrome closes.',
+    ),
     h(
       'div',
       { class: 'row' },
       h(
         'button',
-        { class: 'btn quiet', on: { click: () => void chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }) } },
+        { class: 'btn quiet', on: { click: () => void run(openShortcutSettings) } },
         'Keyboard shortcuts',
       ),
       h('span', { class: 'muted small' }, 'Right-click a field → “Fill from Secret Vault” works too.'),
@@ -757,10 +796,10 @@ function suggestionsSection(settings: Settings) {
       (wanted) =>
         void run(async () => {
           if (wanted) {
-            // Chrome shows its own prompt: "Read and change all your data on all websites".
+            // The browser shows its own prompt for access to all websites.
             const granted = await chrome.permissions.request({ origins: SITE_ORIGINS });
             if (!granted) {
-              toast('Chrome did not grant site access, so suggestions stay off.', 'error');
+              toast(`${browserName()} did not grant site access, so suggestions stay off.`, 'error');
               await render();
               return;
             }
@@ -778,7 +817,10 @@ function suggestionsSection(settings: Settings) {
     h(
       'p',
       { class: 'notice warn' },
-      'This needs Chrome’s “read and change data on all websites” access: a small script then runs on every secure page to spot sign-in fields. ' +
+      (isFirefox()
+        ? 'This needs Firefox’s “access your data for all websites” permission: '
+        : 'This needs Chrome’s “read and change data on all websites” access: ') +
+        'a small script then runs on every secure page to spot sign-in fields. ' +
         'Pages only ever see the login you pick, filled in; the list of names is shown in a box the page cannot read. ' +
         'Off, the extension touches a page only when you click it. With this on, cards can also be filled into payment providers’ card boxes (Stripe, Braintree, Adyen).',
     ),
@@ -810,7 +852,7 @@ function removeSection() {
     h(
       'p',
       { class: 'muted small' },
-      'Deletes the backup copy, any changes not yet on your phone and fingerprint unlock from Chrome. Your phone and your backup files are not affected.',
+      `Deletes the backup copy, any changes not yet on your phone${deviceUnlockSupported() ? ' and fingerprint unlock' : ''} from ${browserName()}. Your phone and your backup files are not affected.`,
     ),
     h(
       'button',

@@ -17,6 +17,7 @@ import {
 import type { AutofillStatus, SecretSummary } from '../../types';
 import { verifiedAppPatches } from '../appCerts';
 import { passkeyNativeId } from '../passkeys';
+import { mirrorCard, unmirrorCard } from './cardMirror';
 import { mirrorsToAutofill, warn } from './helpers';
 import type { VaultCore } from './types';
 
@@ -135,6 +136,8 @@ export function useAutofillSync({
         } else {
           await removeAutofillCredential(summary.id);
         }
+        // Cards have their own store and switch; the security code is read from the vault there.
+        await mirrorCard({ entriesRef, settingsRef, loadErrorRef }, summary, secret);
       } catch (error) {
         console.warn('Failed to sync autofill credential', error);
       }
@@ -148,6 +151,7 @@ export function useAutofillSync({
     }
     try {
       await removeAutofillCredential(id);
+      await unmirrorCard({ entriesRef, settingsRef, loadErrorRef }, id);
     } catch (error) {
       console.warn('Failed to remove autofill credential', error);
     }

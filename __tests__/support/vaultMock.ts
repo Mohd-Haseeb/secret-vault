@@ -15,6 +15,8 @@ export const baseSettings: VaultSettings = {
   autofillCopyTotp: true,
   autofillOfferSave: true,
   autoBackupEnabled: false,
+  autofillCards: false,
+  expiryReminders: false,
 };
 
 export function makeState(patch: Record<string, unknown> = {}): Record<string, any> {
@@ -28,6 +30,8 @@ export function makeState(patch: Record<string, unknown> = {}): Record<string, a
     lockVersion: 0,
     statusMessage: null,
     supportsRuntimeDeviceAuth: false,
+    vaultGate: { password: 'off', biometrics: 'off', biometricsAvailable: false, eraseOffered: false },
+    passwordRequest: null,
     settings: { ...baseSettings },
     autofill: { supported: false, enabled: false, isSelectedService: false, browsers: [] },
     hasPendingUndo: false,

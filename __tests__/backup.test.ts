@@ -1,6 +1,7 @@
 const mockNativeDerive = jest.fn();
 jest.mock('../modules/vault-autofill', () => ({
   deriveKeyPbkdf2Native: (...a: unknown[]) => mockNativeDerive(...a),
+  deriveKeyArgon2idNative: async () => null,
 }));
 
 jest.mock('expo-crypto', () => require('./support/expoCryptoMock'));
@@ -99,6 +100,79 @@ describe('backup crypto', () => {
     ).rejects.toMatchObject({ code: 'wrong-password' });
   });
 
+  describe('files from versions that wrote the encrypted bytes as an object', () => {
+    /** What JSON.stringify makes of a Uint8Array: how every backup was written until Dec 2026. */
+    const legacy = (text: string) => {
+      const file = JSON.parse(text);
+      return { ...file, data: JSON.parse(JSON.stringify(base64ToBytes(file.data))) };
+    };
+
+    it('opens them, v1 and v2', async () => {
+      const plaintext = JSON.stringify(buildBackupPayload([entry('a', 'Pässwörd 🔑')], '1.0.0'));
+      const v1 = legacy(await encryptBackup(plaintext, 'password-one-1', ITER));
+      expect(v1.data['0']).toEqual(expect.any(Number));
+      expect(await decryptBackup(JSON.stringify(v1, null, 2), 'password-one-1')).toBe(plaintext);
+      const v2 = legacy(
+        await encryptBackup(plaintext, 'password-one-1', { kdf: 'argon2id', argon2: { t: 1, m: 1024, p: 1 } }),
+      );
+      expect(await decryptBackup(JSON.stringify(v2), 'password-one-1')).toBe(plaintext);
+    });
+
+    it('still checks the password and refuses anything that isn’t bytes', async () => {
+      const file = legacy(await encryptBackup('{"entries":[]}', 'password-one-1', ITER));
+      await expect(decryptBackup(JSON.stringify(file), 'password-two-2')).rejects.toMatchObject({ code: 'wrong-password' });
+      const { 1: _gap, ...withGap } = file.data;
+      for (const data of [{}, [1, 2], null, 7, withGap, { ...file.data, 0: 256 }, { ...file.data, 0: 'a' }, { ...file.data, x: 1 }]) {
+        expect(() => parseBackupFile(JSON.stringify({ ...file, data }))).toThrow(
+          expect.objectContaining({ code: 'invalid-format' }),
+        );
+      }
+    });
+  });
+
+  it('writes the encrypted data as base64 text', async () => {
+    const file = JSON.parse(await encryptBackup('{"entries":[]}', 'password-one-1', ITER));
+    expect(typeof file.data).toBe('string');
+    expect(base64ToBytes(file.data)).toHaveLength('{"entries":[]}'.length);
+  });
+
+  it('makes no backup when the new file doesn’t open again', async () => {
+    const { AESSealedData } = require('expo-crypto');
+    const spy = jest.spyOn(AESSealedData.prototype, 'ciphertext').mockResolvedValueOnce(new Uint8Array(14));
+    await expect(encryptBackup('{"entries":[]}', 'password-one-1', ITER)).rejects.toThrow();
+    spy.mockResolvedValueOnce('not bytes');
+    await expect(encryptBackup('{"entries":[]}', 'password-one-1', ITER)).rejects.toThrow('Unexpected ciphertext type');
+    spy.mockRestore();
+  });
+
+  it('tells an empty or cut-off file from a foreign one and from a wrong password', async () => {
+    const text = await encryptBackup('{"entries":[]}', 'password-one-1', ITER);
+    const code = (value: string) =>
+      decryptBackup(value, 'password-one-1').then(
+        () => 'opened',
+        (error: BackupError) => error.code,
+      );
+    expect(await code('')).toBe('empty-file');
+    expect(await code(' \n')).toBe('empty-file');
+    for (const length of [text.length - 1, text.length - 40, 200, 60]) {
+      expect(await code(text.slice(0, length))).toBe('incomplete-file');
+    }
+    expect(await code('{"format":"other","data":"abc')).toBe('invalid-format');
+    expect(await code('name,url,username')).toBe('invalid-format');
+    expect(await code(text)).toBe('opened');
+  });
+
+  it('a failure before the password is tried is not reported as a wrong password', async () => {
+    const text = await encryptBackup('{"entries":[]}', 'password-one-1', ITER);
+    const { AESSealedData } = require('expo-crypto');
+    const spy = jest.spyOn(AESSealedData, 'fromParts').mockImplementationOnce(() => {
+      throw new TypeError('conversion failed');
+    });
+    await expect(decryptBackup(text, 'password-one-1')).rejects.toMatchObject({ code: 'cannot-open' });
+    spy.mockRestore();
+    expect(await decryptBackup(text, 'password-one-1')).toBe('{"entries":[]}');
+  });
+
   it('validates format, version and kdf bounds', async () => {
     const file = JSON.parse(await encryptBackup('x', 'password-one-1', ITER));
     expect(() => parseBackupFile('not json')).toThrow(BackupError);
@@ -188,6 +262,16 @@ describe('backup payload and merge', () => {
     expect(codeOnly({ hasTotp: true, codeOnly: 'yes' })).toBeUndefined();
     expect(parseBackupPayload(entry({ id: 'a/b' }))).toBeNull();
     expect(parseBackupPayload(entry({ id: '' }))).toBeNull();
+  });
+
+  it('leaves out a damaged entry and counts it instead of refusing the whole file', () => {
+    const parsed = parseBackupPayload(
+      JSON.stringify({ entries: [entry('a', 'A'), { ...entry('b', 'B'), secret: 7 }, null, entry('c', 'C')] }),
+    );
+    expect(parsed?.entries.map((e) => e.summary.id)).toEqual(['a', 'c']);
+    expect(parsed?.damagedEntries).toBe(2);
+    expect(parseBackupPayload(JSON.stringify({ entries: [entry('a', 'A')] }))).not.toHaveProperty('damagedEntries');
+    expect(parseBackupPayload('{"entries":[]}')?.entries).toEqual([]);
   });
 
   it('skips existing ids and renames label collisions', () => {

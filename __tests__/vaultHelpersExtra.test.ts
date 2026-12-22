@@ -122,8 +122,8 @@ describe('computePasswordHealth', () => {
     expect(report.reused).toEqual([['r1', 'r2']]);
     expect(report.old.map((o) => o.id)).toEqual(['old']);
     expect(report.withoutTotp).toEqual(['r1']);
-    // problem entries: weak, r1, r2, old => 4 of 5
-    expect(report.score).toBe(20);
+    // problem entries: weak, r1, r2 => 3 of 5 (age alone is informational)
+    expect(report.score).toBe(40);
   });
 
   it('scores 100 when nothing is checked', () => {

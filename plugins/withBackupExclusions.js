@@ -28,7 +28,11 @@ const PREF_FILES = [
   "secret_vault_autofill",
   "secret_vault_autofill_plain",
   "secret_vault_clipboard",
+  "secret_vault_gate",
+  "secret_vault_reminders",
 ];
+// Attached files: ciphertext whose keys live in SecureStore (src/storage/attachmentCleanup.ts).
+const FILES = [".attachments"];
 const DATABASES = [
   "RKStorage",
   "RKStorage-journal",
@@ -51,6 +55,9 @@ function excludeLines(indent) {
   }
   for (const name of DATABASES) {
     lines.push(`${indent}<exclude domain="database" path="${name}"/>`);
+  }
+  for (const name of FILES) {
+    lines.push(`${indent}<exclude domain="file" path="${name}"/>`);
   }
   return lines.join("\n");
 }

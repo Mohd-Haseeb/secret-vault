@@ -1,9 +1,12 @@
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, configure, render, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { SecretDraft } from '../src/types';
 import { resetIndexCacheForTests } from '../src/storage/vaultStorage';
 import { createEmptyDraft } from '../src/vault/vaultHelpers';
 import { useVault, VaultProvider } from '../src/vault/VaultProvider';
+
+// Suites run in parallel; the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 5000 });
 
 const mockStore = new Map<string, string>();
 const mockFiles = new Map<string, string>();
@@ -233,6 +236,14 @@ describe('VaultProvider features', () => {
       expect(await vault.copyTotpValue('nope', codes![entry.id] as never)).toBe(false);
     });
 
+    // Nothing is stored for the missing password: opening and editing the entry must still work.
+    await act(async () => {
+      expect(await vault.revealSecretBundle(entry.id)).toMatchObject({
+        secret: '',
+        totp: expect.stringContaining('JBSWY3DPEHPK3PXP'),
+      });
+    });
+
     // Adding a password later turns it back into a normal login.
     await save({ ...login({ totp: 'JBSWY3DPEHPK3PXP' }), id: entry.id, createdAt: entry.createdAt });
     expect(vault.entries[0].codeOnly).toBeUndefined();
@@ -382,12 +393,26 @@ describe('VaultProvider features', () => {
     });
     expect(vault.statusMessage?.text).toBe('Wrong password or damaged backup');
 
+    // A copy that never finished: not blamed on the password.
+    mockFiles.set('file:///cache/cut.svbackup', fileText.slice(0, -100));
+    mockFiles.set('file:///cache/empty.svbackup', '');
+    for (const [file, message] of [
+      ['cut', /^Part of that backup is missing/],
+      ['empty', /^That file is empty/],
+    ] as const) {
+      await act(async () => {
+        expect(await vault.importBackup(`file:///cache/${file}.svbackup`, 'a long enough password')).toBeNull();
+      });
+      expect(vault.statusMessage?.text).toMatch(message);
+    }
+    expect(vault.entries).toHaveLength(2);
+
     // Importing into the same vault: everything exists already.
     let result: Awaited<ReturnType<Vault['importBackup']>> = null;
     await act(async () => {
       result = await vault.importBackup(uri!, 'a long enough password');
     });
-    expect(result).toEqual({ imported: 0, skippedExisting: 2, renamed: 0 });
+    expect(result).toEqual({ imported: 0, skippedExisting: 2, renamed: 0, filesFailed: 0, filesOverLimit: 0 });
 
     // Delete one entry, add a colliding label with a different id, then import.
     const target = original.find((e) => e.label === 'GitHub')!;
@@ -398,10 +423,15 @@ describe('VaultProvider features', () => {
     await act(async () => {
       result = await vault.importBackup(uri!, 'a long enough password');
     });
-    expect(result).toEqual({ imported: 1, skippedExisting: 1, renamed: 1 });
+    expect(result).toEqual({ imported: 1, skippedExisting: 1, renamed: 1, filesFailed: 0, filesOverLimit: 0 });
     expect(vault.entries.map((e) => e.label)).toContain('GitHub (imported)');
     expect(keysFor(target.id)).toHaveLength(2); // secret + totp
 
+    // After sharing, the receiving app may still be reading it.
+    await act(async () => {
+      await vault.discardExportedBackup(uri!, { afterSharing: true });
+    });
+    expect(mockFiles.has(uri!)).toBe(true);
     await act(async () => {
       await vault.discardExportedBackup(uri!);
     });
@@ -758,6 +788,39 @@ describe('VaultProvider features', () => {
       expect(vault.entries[0].updatedAt).toBe(updatedAt);
       expect(vault.entries[0].historyCount ?? 0).toBe(0);
       expect(vault.statusMessage?.text).not.toBe('Updated password for github.com');
+    });
+
+    it('brings dismissed health warnings back when a save changes the password, not when it is the same', async () => {
+      await mount();
+      await save(login({ secret: 'old-password-1' }));
+      const { id } = vault.entries[0];
+      const dismiss = () =>
+        act(async () => {
+          expect(await vault.setHealthIgnored(id, ['weak', 'reused'])).toBe(true);
+        });
+
+      // One-tap save, written without opening the app.
+      await dismiss();
+      pendingNative = [capture({ id: 'p-one-tap', password: 'new-password-2', targetId: id })];
+      await foreground();
+      await waitFor(() => expect(mockDiscardPendingSave).toHaveBeenCalledWith('p-one-tap'));
+      expect(mockStore.get(`local-secret-vault.secret.${id}`)).toBe('new-password-2');
+      expect(vault.entries[0].healthIgnored).toBeUndefined();
+
+      // Reviewed in the app: the same password keeps the choice, another one drops it.
+      await dismiss();
+      for (const [pendingId, password, kept] of [
+        ['p-same', 'new-password-2', ['weak', 'reused']],
+        ['p-other', 'new-password-3', undefined],
+      ] as const) {
+        pendingNative = [capture({ id: pendingId, password, targetId: null })];
+        await foreground();
+        await waitFor(() => expect(vault.pendingSaves.map((p) => p.id)).toEqual([pendingId]));
+        await act(async () => {
+          expect(await vault.applyPendingSaveToEntry(pendingId, id)).toBe(true);
+        });
+        expect(vault.entries[0].healthIgnored).toEqual(kept);
+      }
     });
 
     it('stores captured app certs on create and unions them into an existing entry', async () => {

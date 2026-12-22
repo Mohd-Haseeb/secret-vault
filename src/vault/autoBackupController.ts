@@ -348,6 +348,7 @@ export class AutoBackupController {
       const read = await this.deps.readEntries();
       if (!read.ok) {
         const n = read.unreadable;
+        if (read.fileFailed) throw new Error('an attached file couldn’t be read');
         throw new Error(`${n} ${n === 1 ? 'entry' : 'entries'} couldn’t be read`);
       }
       if (read.entries.length === 0) {
@@ -361,11 +362,10 @@ export class AutoBackupController {
           const payload = JSON.stringify(
             backup.buildBackupPayload(read.entries, this.deps.appVersion, attemptedAt, handled),
           );
-          text = await backup.encryptBackupWithKey(payload, {
-            key,
-            salt: b64ToBytes(record.salt),
-            iterations: record.iterations,
-          });
+          const material = { key, salt: b64ToBytes(record.salt), iterations: record.iterations };
+          text = read.attachments
+            ? await backup.encryptBackupWithKey(payload, material, read.attachments)
+            : await backup.encryptBackupWithKey(payload, material);
         } finally {
           key.fill(0);
         }

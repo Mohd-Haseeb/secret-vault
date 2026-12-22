@@ -37,9 +37,8 @@ interface BlobCipher {
 }
 
 /** AES-256-GCM with a non-exportable Android Keystore key. */
-internal class KeystoreBlobCipher : BlobCipher {
+internal class KeystoreBlobCipher(private val alias: String = "secret_vault_autofill_key") : BlobCipher {
   companion object {
-    private const val ALIAS = "secret_vault_autofill_key"
     private const val IV_BYTES = 12
     private const val TAG_BYTES = 16
   }
@@ -61,7 +60,7 @@ internal class KeystoreBlobCipher : BlobCipher {
   private fun existingKey(): SecretKey? {
     cachedKey?.let { return it }
     return synchronized(this) {
-      cachedKey ?: ((keystore().getKey(ALIAS, null) ?: keystore().getKey(ALIAS, null)) as? SecretKey)
+      cachedKey ?: ((keystore().getKey(alias, null) ?: keystore().getKey(alias, null)) as? SecretKey)
         ?.also { cachedKey = it }
     }
   }
@@ -72,7 +71,7 @@ internal class KeystoreBlobCipher : BlobCipher {
   private fun generate(): SecretKey {
     val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
     gen.init(
-      KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+      KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
         .setKeySize(256)
@@ -111,7 +110,7 @@ internal class KeystoreBlobCipher : BlobCipher {
 
   override fun deleteKey() {
     cachedKey = null
-    keystore().deleteEntry(ALIAS)
+    keystore().deleteEntry(alias)
   }
 
   private inline fun <T> keyOp(block: () -> T): T = try {

@@ -1,12 +1,14 @@
+import { base64ByteLength, openSealedAttachment } from './attachmentCrypto';
 import {
   BackupError,
+  type BackupErrorCode,
   type BackupFile,
   base64ToBytes,
-  decryptBackup,
   deriveBackupKey,
-  parseBackupFile,
+  openBackup,
+  sealedAttachment,
 } from './backupCrypto';
-import { parseBackupPayload } from './backupData';
+import { type BackupPayload, parseBackupPayload } from './backupData';
 
 /** Compares without exiting early on the first differing byte. */
 export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -37,8 +39,43 @@ export async function checkBackupPassword(
 }
 
 export type BackupVerifyResult =
-  | { ok: true; entryCount: number; exportedAt: string; version?: number; kdf?: string }
-  | { ok: false; reason: 'wrong-password' | 'invalid-format' | 'unsupported-version' | 'damaged' };
+  | {
+      ok: true;
+      entryCount: number;
+      exportedAt: string;
+      version?: number;
+      kdf?: string;
+      /** Attached files in the backup, all of which opened; absent when there are none. */
+      fileCount?: number;
+    }
+  | {
+      ok: false;
+      reason: BackupErrorCode | 'damaged';
+      /** `damaged` because this many attached files are missing or don't open. */
+      damagedFiles?: number;
+      /** `damaged` because this many entries can't be used. */
+      damagedEntries?: number;
+    };
+
+/** Opens every attached file, one at a time, keeping none of them. */
+async function checkAttachments(file: BackupFile, payload: BackupPayload) {
+  let count = 0;
+  let damaged = 0;
+  for (const entry of payload.entries) {
+    for (const item of entry.attachments ?? []) {
+      count += 1;
+      try {
+        const sealed = sealedAttachment(file, item.id);
+        if (sealed === undefined) throw new Error('missing');
+        const plain = await openSealedAttachment(item.id, item.key, sealed);
+        if (base64ByteLength(plain) !== item.size) throw new Error('wrong size');
+      } catch {
+        damaged += 1;
+      }
+    }
+  }
+  return { count, damaged };
+}
 
 /**
  * Decrypts a backup file's text in memory and reports what it holds. Nothing
@@ -51,19 +88,29 @@ export async function verifyBackupText(
   let file: BackupFile;
   let plaintext: string;
   try {
-    file = parseBackupFile(text);
-    plaintext = await decryptBackup(text, password);
+    ({ file, plaintext } = await openBackup(text, password));
   } catch (error) {
     if (error instanceof BackupError) return { ok: false, reason: error.code };
     return { ok: false, reason: 'invalid-format' };
   }
   const payload = parseBackupPayload(plaintext);
   if (!payload) return { ok: false, reason: 'damaged' };
+  const { count, damaged } = await checkAttachments(file, payload);
+  const { damagedEntries } = payload;
+  if (damaged > 0 || damagedEntries) {
+    return {
+      ok: false,
+      reason: 'damaged',
+      ...(damaged > 0 ? { damagedFiles: damaged } : {}),
+      ...(damagedEntries ? { damagedEntries } : {}),
+    };
+  }
   return {
     ok: true,
     entryCount: payload.entries.length,
     exportedAt: payload.exportedAt,
     version: file.version,
     kdf: file.kdf.name,
+    ...(count > 0 ? { fileCount: count } : {}),
   };
 }

@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { PermissionsAndroid, Platform } from 'react-native';
 import { requireOptionalNativeModule } from 'expo';
 
 /**
@@ -22,6 +22,24 @@ export type AutofillCredential = {
   /** Android package -> base64url SHA-256 signing certs the app must present to be filled. */
   appCerts?: Record<string, string[]>;
 };
+
+/**
+ * A payment card as copied into the native store (Android). Never the PIN, custom fields or
+ * notes. `revision` is opaque to native code and tells a stale copy from a current one.
+ */
+export type AutofillCard = {
+  id: string;
+  label: string;
+  number: string;
+  holder: string;
+  /** `MM/YY` or `MM/YYYY`, as the vault holds it; may be empty. */
+  expiry: string;
+  /** Security code; may be empty. */
+  cvv: string;
+  revision: string;
+};
+
+export type NotificationPermission = 'granted' | 'denied' | 'unsupported';
 
 /** An installed launcher app (Android). */
 export type LaunchableApp = {
@@ -132,10 +150,22 @@ export type WifiNetwork = {
  */
 export type WifiJoinResult = 'saved' | 'exists' | 'cancelled' | 'unsupported' | 'failed';
 
+/**
+ * saved: written, and it reads back the same; unverified: written, but that place can't be read
+ * back; cancelled: the user closed the dialog; failed: nothing usable was written;
+ * unsupported: no save dialog here (iOS, where the share sheet has Save to Files; older builds).
+ */
+export type SaveCopyResult = 'saved' | 'unverified' | 'cancelled' | 'failed' | 'unsupported';
+
+/** The vault password's verifier, as native autofill needs it (never the password). */
+export type NativeVaultGate = { salt: string; iterations: number; hash: string };
+
 type NativeVaultAutofill = {
   isSupported(): boolean;
+  setVaultGate?(gate: NativeVaultGate | null, biometrics: 'keep' | 'create' | 'off'): Promise<void>;
   canAddWifiNetwork?(): boolean;
   addWifiNetwork?(network: WifiNetwork): Promise<WifiJoinResult>;
+  saveCopy?(uri: string, name: string, mimeType: string): Promise<SaveCopyResult>;
   isServiceSelected(): Promise<boolean>;
   openSettings(): Promise<boolean>;
   openServicePicker?(): Promise<boolean>;
@@ -147,6 +177,16 @@ type NativeVaultAutofill = {
   upsertMany?(credentials: AutofillCredential[]): Promise<void>;
   remove(id: string): Promise<void>;
   clear(): Promise<void>;
+  replaceCards?(cards: AutofillCard[]): Promise<void>;
+  upsertCard?(card: AutofillCard): Promise<void>;
+  removeCard?(id: string): Promise<void>;
+  clearCards?(): Promise<void>;
+  listCards?(): Promise<{ id: string; revision: string }[]>;
+  scheduleReminders?(timesMs: number[]): Promise<void>;
+  cancelReminders?(): Promise<void>;
+  getNotificationPermission?(): Promise<NotificationPermission>;
+  /** iOS only: Android asks through React Native. */
+  requestNotificationPermission?(): Promise<NotificationPermission>;
   copySensitive(text: string, clearAfterMs: number): Promise<boolean>;
   clearSensitive?(): Promise<boolean>;
   setOptions(options: AutofillOptions): Promise<void>;
@@ -311,6 +351,74 @@ export async function clearAutofillCredentials(): Promise<void> {
   await native.clear();
 }
 
+/** Android 8+ builds that can fill payment cards. */
+export function isCardAutofillSupported(): boolean {
+  return Platform.OS === 'android' && !!native?.replaceCards && isAutofillSupported();
+}
+
+/** Replaces every card in the native store. Rejects when it can't be stored. */
+export async function replaceAutofillCards(cards: AutofillCard[]): Promise<void> {
+  await native?.replaceCards?.(cards);
+}
+
+export async function upsertAutofillCard(card: AutofillCard): Promise<void> {
+  await native?.upsertCard?.(card);
+}
+
+export async function removeAutofillCard(id: string): Promise<void> {
+  await native?.removeCard?.(id);
+}
+
+/** Removes every mirrored card. Rejects when the wipe fails. */
+export async function clearAutofillCards(): Promise<void> {
+  await native?.clearCards?.();
+}
+
+/** Ids and revisions of the mirrored cards; rejects when the store can't be read. */
+export async function listAutofillCards(): Promise<{ id: string; revision: string }[]> {
+  return (await native?.listCards?.()) ?? [];
+}
+
+// ---- expiry reminders: local notifications with a fixed, value-free text ----
+
+export function areRemindersSupported(): boolean {
+  return typeof native?.scheduleReminders === 'function';
+}
+
+/** Replaces all scheduled reminders. Only the times are stored natively. */
+export async function scheduleReminders(timesMs: number[]): Promise<void> {
+  await native?.scheduleReminders?.(timesMs);
+}
+
+export async function cancelReminders(): Promise<void> {
+  await native?.cancelReminders?.();
+}
+
+export async function getNotificationPermission(): Promise<NotificationPermission> {
+  if (!native?.getNotificationPermission) return 'unsupported';
+  try {
+    return await native.getNotificationPermission();
+  } catch {
+    return 'unsupported';
+  }
+}
+
+/** Asks for the permission where the system still allows asking; resolves the state after. */
+export async function requestNotificationPermission(): Promise<NotificationPermission> {
+  try {
+    if (Platform.OS === 'ios') {
+      return (await native?.requestNotificationPermission?.()) ?? 'unsupported';
+    }
+    // Below Android 13 there is nothing to ask: notifications are on unless switched off.
+    if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+      await PermissionsAndroid.request('android.permission.POST_NOTIFICATIONS');
+    }
+  } catch {
+    // The state below says what happened.
+  }
+  return getNotificationPermission();
+}
+
 /**
  * Copies `text` marked as sensitive (hidden from the Android 13+ clipboard
  * preview) and schedules a native clear after `clearAfterMs`, which keeps
@@ -351,6 +459,28 @@ export async function setAutofillOptions(options: AutofillOptions): Promise<void
   } catch {
     // Older native builds without options: ignore.
   }
+}
+
+/**
+ * Android: makes autofill and the sign-in sheet ask for the vault password instead of the phone's
+ * screen lock (null: the screen lock again). `create` binds biometrics to the fingerprints and
+ * faces enrolled right now, so only pass it right after the user proved who they are; `keep`
+ * leaves an existing binding alone. Rejects when it can't be stored: a caller must not then say
+ * the password is set. Does nothing on iOS, where autofill is off while a password is set.
+ */
+export async function setNativeVaultGate(
+  gate: NativeVaultGate | null,
+  biometrics: 'keep' | 'create' | 'off',
+): Promise<void> {
+  if (!native || Platform.OS !== 'android') return;
+  if (!native.setVaultGate) {
+    if (gate) throw new Error('This build can’t protect autofill with a vault password');
+    return;
+  }
+  await native.setVaultGate(
+    gate ? { salt: gate.salt, iterations: gate.iterations, hash: gate.hash } : null,
+    biometrics,
+  );
 }
 
 /** A pending save without its password (see listPendingSaves). */
@@ -606,6 +736,21 @@ export async function addWifiNetwork(network: WifiNetwork): Promise<WifiJoinResu
   if (!native?.addWifiNetwork) return 'unsupported';
   try {
     return await native.addWifiNetwork(network);
+  } catch {
+    return 'failed';
+  }
+}
+
+/** Whether `saveCopy` can show Android's save dialog. False on iOS, Expo Go and in Jest. */
+export function canSaveCopy(): boolean {
+  return !!native?.saveCopy;
+}
+
+/** Asks where to save, then copies a file from the app's cache there and checks the copy. */
+export async function saveCopy(uri: string, name: string, mimeType: string): Promise<SaveCopyResult> {
+  if (!native?.saveCopy) return 'unsupported';
+  try {
+    return await native.saveCopy(uri, name, mimeType);
   } catch {
     return 'failed';
   }

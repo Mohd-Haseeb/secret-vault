@@ -1,5 +1,6 @@
 package expo.modules.vaultautofill
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -7,11 +8,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.autofill.AutofillManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 class VaultAutofillModule : Module() {
   /** Set on the module queue, taken on the main thread (activity result): guarded by [wifiLock]. */
@@ -24,6 +28,11 @@ class VaultAutofillModule : Module() {
     pendingWifiPromise = next
     prev
   }
+
+  private class PendingSave(val source: File, val promise: Promise)
+
+  /** Set on the module queue, taken on the main thread (activity result). */
+  private val pendingSave = AtomicReference<PendingSave?>(null)
 
   private val context: Context
     get() = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
@@ -51,6 +60,12 @@ class VaultAutofillModule : Module() {
       parsed[pkg] = (v as? List<*>)?.mapNotNull { it as? String } ?: continue
     }
     return CredentialMatcher.sanitizeAppCerts(parsed, sites.map { it.trim().lowercase() })
+  }
+
+  private fun parseCard(raw: Map<String, Any?>): CardInput? {
+    fun str(key: String) = raw[key] as? String ?: ""
+    val id = str("id").ifEmpty { return null }
+    return CardInput(id, str("label"), str("number"), str("holder"), str("expiry"), str("cvv"), str("revision"))
   }
 
   private fun parsePasskey(raw: Map<String, Any?>): PasskeyWithKey? {
@@ -122,6 +137,9 @@ class VaultAutofillModule : Module() {
 
     Function("isSupported") { Build.VERSION.SDK_INT >= Build.VERSION_CODES.O }
 
+    // For the vault password's waits: keeps counting while the phone sleeps (clock.ts).
+    Function("elapsedRealtimeMs") { SystemClock.elapsedRealtime().toDouble() }
+
     Function("canAddWifiNetwork") { WifiJoin.isSupported() }
 
     AsyncFunction("addWifiNetwork") { network: Map<String, Any?>, promise: Promise ->
@@ -149,7 +167,40 @@ class VaultAutofillModule : Module() {
       }
     }
 
+    // Saves a file from the app's cache where the user picks (SaveCopy.kt).
+    AsyncFunction("saveCopy") { uri: String, name: String, mimeType: String, promise: Promise ->
+      val activity = appContext.currentActivity
+      if (activity == null) {
+        promise.resolve("unsupported")
+        return@AsyncFunction
+      }
+      val source = SaveCopy.sourceFile(context.cacheDir, Uri.parse(uri).path)
+      if (source == null) {
+        promise.resolve("failed")
+        return@AsyncFunction
+      }
+      val pending = PendingSave(source, promise)
+      pendingSave.getAndSet(pending)?.promise?.resolve("cancelled")
+      try {
+        activity.startActivityForResult(SaveCopy.buildIntent(name, mimeType), SaveCopy.REQUEST_CODE)
+      } catch (_: Exception) {
+        // No app handles the save dialog.
+        if (pendingSave.compareAndSet(pending, null)) promise.resolve("unsupported")
+      }
+    }
+
     OnActivityResult { _, payload ->
+      if (payload.requestCode == SaveCopy.REQUEST_CODE) {
+        val pending = pendingSave.getAndSet(null) ?: return@OnActivityResult
+        val target = payload.data?.data?.takeIf { payload.resultCode == Activity.RESULT_OK }
+        if (target == null) {
+          pending.promise.resolve("cancelled")
+          return@OnActivityResult
+        }
+        val ctx = context.applicationContext
+        Thread { pending.promise.resolve(SaveCopy.save(ctx, pending.source, target)) }.start()
+        return@OnActivityResult
+      }
       if (payload.requestCode != WifiJoin.REQUEST_CODE) return@OnActivityResult
       val promise = swapWifiPromise(null) ?: return@OnActivityResult
       promise.resolve(WifiJoin.parseResult(payload.resultCode, payload.data))
@@ -271,6 +322,30 @@ class VaultAutofillModule : Module() {
       AutofillStore.get(context).clear()
     }
 
+    // ---- payment cards (autofill only; never the PIN) ----
+
+    AsyncFunction("replaceCards") { cards: List<Map<String, Any?>> ->
+      AutofillStore.get(context).replaceCards(cards.mapNotNull { parseCard(it) })
+    }
+
+    AsyncFunction("upsertCard") { card: Map<String, Any?> ->
+      parseCard(card)?.let { AutofillStore.get(context).upsertCard(it) }
+      Unit
+    }
+
+    AsyncFunction("removeCard") { id: String ->
+      AutofillStore.get(context).removeCard(id)
+    }
+
+    AsyncFunction("clearCards") {
+      AutofillStore.get(context).clearCards()
+    }
+
+    // Ids and revisions only; rejects on a read failure.
+    AsyncFunction("listCards") {
+      AutofillStore.get(context).listCardsStrict().map { mapOf("id" to it.id, "revision" to it.revision) }
+    }
+
     // ---- Credential Manager provider (passkeys + passwords, Android 14+) ----
 
     Function("isCredentialProviderSupported") { Build.VERSION.SDK_INT >= 34 }
@@ -330,6 +405,20 @@ class VaultAutofillModule : Module() {
       AutofillStore.get(context).removePasskey(id)
     }
 
+    // ---- expiry reminders (only times cross over; the notification text is fixed) ----
+
+    AsyncFunction("scheduleReminders") { times: List<Double> ->
+      Reminders.schedule(context.applicationContext, times.map { it.toLong() })
+    }
+
+    AsyncFunction("cancelReminders") {
+      Reminders.cancel(context.applicationContext)
+    }
+
+    AsyncFunction("getNotificationPermission") {
+      Reminders.permission(context.applicationContext)
+    }
+
     AsyncFunction("copySensitive") { text: String, clearAfterMs: Double, promise: Promise ->
       val ctx = context
       Handler(Looper.getMainLooper()).post {
@@ -359,6 +448,21 @@ class VaultAutofillModule : Module() {
         offerSave = options["offerSave"] as? Boolean ?: true,
         enabled = options["enabled"] as? Boolean,
       )
+    }
+
+    // Null turns the vault password off for autofill. Rejects when it can't be stored.
+    AsyncFunction("setVaultGate") { verifier: Map<String, Any?>?, biometrics: String ->
+      val gate = VaultGate.get(context)
+      if (verifier == null) {
+        gate.clear()
+      } else {
+        fun bytes(key: String) =
+          android.util.Base64.decode(verifier[key] as String, android.util.Base64.DEFAULT)
+        gate.set(
+          GateVerifier(bytes("salt"), (verifier["iterations"] as Number).toInt(), bytes("hash")),
+          biometrics,
+        )
+      }
     }
 
     AsyncFunction("getPendingSaves") {

@@ -51,6 +51,37 @@ data class PendingSave(
 
 data class UsageEvent(val id: String, val at: Long)
 
+/** A mirrored payment card as suggestions list it: never its number or security code. */
+data class CardMeta(
+  val id: String,
+  val label: String,
+  val last4: String,
+  val holder: String,
+  /** As the vault holds it (`MM/YY`); may be empty. */
+  val expiry: String,
+  val hasCvv: Boolean,
+  /** Opaque to native code: lets the app tell a stale copy from a current one. */
+  val revision: String,
+)
+
+/** What a fill needs from the card's secret blob (the caller wipes it). The PIN is never here. */
+class CardSecret(val number: CharArray, val cvv: CharArray?) {
+  fun wipe() {
+    number.fill('\u0000')
+    cvv?.fill('\u0000')
+  }
+}
+
+data class CardInput(
+  val id: String,
+  val label: String,
+  val number: String,
+  val holder: String,
+  val expiry: String,
+  val cvv: String,
+  val revision: String,
+)
+
 /**
  * Encrypted native store for autofill. Metadata index and passwords are encrypted
  * separately with a non-exportable Keystore AES-GCM key, so matching never decrypts passwords.
@@ -60,6 +91,7 @@ data class UsageEvent(val id: String, val at: Long)
  * - a damaged credential index drops the credential index and its password/TOTP blobs, never
  *   passkeys or pending saves;
  * - a damaged passkey index drops passkeys only; a damaged pending index drops pending saves only;
+ * - a damaged card blob drops that card only; a damaged card index drops the cards only;
  * - everything (and the key) goes only when the key itself is proven gone or unusable, at which
  *   point nothing encrypted with it can be read anyway.
  * Transient Keystore errors drop nothing. Whenever logins are dropped, [needsResync] turns true
@@ -89,6 +121,8 @@ class AutofillStore internal constructor(
     internal const val MAX_PENDING_HARD = 100
     private const val KEY_PASSKEYS = "passkey_index"
     private const val PK_PREFIX = "pk."
+    private const val KEY_CARDS = "card_index"
+    private const val CARD_PREFIX = "card."
 
     private const val PLAIN_PREFS = "secret_vault_autofill_plain"
     private const val OPT_COPY_TOTP = "opt_copy_totp"
@@ -128,6 +162,9 @@ class AutofillStore internal constructor(
 
   /** Decrypted passkey metadata (never private keys). Dropped on every passkey write and on wipe. */
   @Volatile private var cachedPasskeys: List<StoredPasskey>? = null
+
+  /** Decrypted card index (never numbers or codes). Dropped on every card write and on wipe. */
+  @Volatile private var cachedCards: List<CardMeta>? = null
 
   // ---- crypto + corruption handling ----
 
@@ -171,6 +208,7 @@ class AutofillStore internal constructor(
     cachedExclusions = null
     cachedIndex = null
     cachedPasskeys = null
+    cachedCards = null
   }
 
   /**
@@ -373,7 +411,7 @@ class AutofillStore internal constructor(
   }
 
   /**
-   * Wipes credentials, TOTP secrets, passkeys (including private keys), pending saves,
+   * Wipes credentials, TOTP secrets, payment cards, passkeys (including private keys), pending saves,
    * usage events and the key. Options stay. The JS vault must pull unsynced passkeys
    * ([unsyncedPasskeys]) BEFORE calling this, or natively created passkeys are lost.
    *
@@ -588,6 +626,137 @@ class AutofillStore internal constructor(
     return when {
       v.startsWith("app:") -> CredentialMatcher.normalizePackage(v.removePrefix("app:")).takeIf { it.isNotEmpty() }?.let { "app:$it" }
       else -> CredentialMatcher.normalizeHost(v.removePrefix("web:")).takeIf { it.isNotEmpty() }?.let { "web:$it" }
+    }
+  }
+
+  // ---- payment cards (same key; the index and each card's secrets in separate blobs) ----
+
+  private fun readCards(): List<CardMeta> {
+    cachedCards?.let { return it }
+    val enc = prefs.getString(KEY_CARDS, null) ?: return emptyList()
+    val r = open(enc) { bytes ->
+      val arr = JSONArray(String(bytes, Charsets.UTF_8))
+      (0 until arr.length()).map {
+        val o = arr.getJSONObject(it)
+        CardMeta(
+          o.getString("id"), o.optString("label"), o.optString("last4"), o.optString("holder"),
+          o.optString("expiry"), o.optBoolean("hasCvv"), o.optString("revision"),
+        )
+      }
+    }
+    return when (r) {
+      is Opened.Ok -> r.value.also { cachedCards = it }
+      Opened.Corrupt -> {
+        // Proof of corruption: drop only card data; the app mirrors the cards again.
+        val ed = prefs.edit()
+        StoreKeys.cardKeys(prefs.all.keys).forEach { ed.remove(it) }
+        ed.commit()
+        cachedCards = null
+        markResyncNeeded()
+        emptyList()
+      }
+      Opened.KeyLost -> emptyList()
+    }
+  }
+
+  private fun writeCards(list: List<CardMeta>, ed: SharedPreferences.Editor) {
+    val arr = JSONArray()
+    list.forEach {
+      arr.put(
+        JSONObject().put("id", it.id).put("label", it.label).put("last4", it.last4)
+          .put("holder", it.holder).put("expiry", it.expiry).put("hasCvv", it.hasCvv)
+          .put("revision", it.revision),
+      )
+    }
+    ed.putString(KEY_CARDS, encrypt(arr.toString().toByteArray(Charsets.UTF_8)))
+    cachedCards = null
+  }
+
+  private fun putCardSecret(ed: SharedPreferences.Editor, card: CardInput) {
+    val blob = JSONObject().put("n", CardFormat.number(card.number)).put("c", card.cvv.trim())
+    ed.putString(CARD_PREFIX + card.id, encrypt(blob.toString().toByteArray(Charsets.UTF_8)))
+  }
+
+  private fun cardMeta(card: CardInput) = CardMeta(
+    card.id, card.label, CardFormat.lastFour(card.number), card.holder.trim(), card.expiry.trim(),
+    card.cvv.isNotBlank(), card.revision,
+  )
+
+  /** Cards to suggest; empty on any failure. Never decrypts a number. */
+  fun listCards(): List<CardMeta> = synchronized(lock) {
+    try { readCards() } catch (_: Exception) { emptyList() }
+  }
+
+  /** Like [listCards] but throws on a read failure, so the app never takes "unreadable" for "none". */
+  fun listCardsStrict(): List<CardMeta> = synchronized(lock) { readCards() }
+
+  /** Replaces every mirrored card. Throws while autofill is off or when it can't be written. */
+  fun replaceCards(items: List<CardInput>) = synchronized(lock) {
+    check(isEnabled()) { "Autofill is off" }
+    val cards = items.distinctBy { it.id }.filter { CardFormat.number(it.number).isNotEmpty() }
+    val ed = prefs.edit()
+    StoreKeys.cardKeys(prefs.all.keys).forEach { ed.remove(it) }
+    cards.forEach { putCardSecret(ed, it) }
+    writeCards(cards.map { cardMeta(it) }, ed)
+    commitOrThrow(ed, "autofill cards")
+  }
+
+  /** Adds or replaces one card. Nothing is stored while autofill is off (a wipe may be racing). */
+  fun upsertCard(card: CardInput) = synchronized(lock) {
+    if (!isEnabled()) return@synchronized Unit
+    if (CardFormat.number(card.number).isEmpty()) return@synchronized removeCard(card.id)
+    val list = readCards().filter { it.id != card.id } + cardMeta(card)
+    val ed = prefs.edit()
+    putCardSecret(ed, card)
+    writeCards(list, ed)
+    commitOrThrow(ed, "autofill card")
+  }
+
+  fun removeCard(id: String) = synchronized(lock) {
+    val list = readCards()
+    if (list.none { it.id == id } && !prefs.contains(CARD_PREFIX + id)) return@synchronized Unit
+    val ed = prefs.edit().remove(CARD_PREFIX + id)
+    writeCards(list.filter { it.id != id }, ed)
+    commitOrThrow(ed, "autofill cards")
+  }
+
+  /** Removes every card without reading anything, so it works on a damaged index too. */
+  fun clearCards() = synchronized(lock) {
+    val keys = StoreKeys.cardKeys(prefs.all.keys)
+    cachedCards = null
+    if (keys.isEmpty()) return@synchronized Unit
+    val ed = prefs.edit()
+    keys.forEach { ed.remove(it) }
+    commitOrThrow(ed, "the card wipe")
+  }
+
+  /** The number and security code of one card, for a fill; null when it can't be read. */
+  fun getCardSecret(id: String): CardSecret? = synchronized(lock) {
+    try {
+      if (readCards().none { it.id == id }) return null
+      val enc = prefs.getString(CARD_PREFIX + id, null) ?: return null
+      val r = open(enc) {
+        val o = JSONObject(String(it, Charsets.UTF_8))
+        CardSecret(o.getString("n").toCharArray(), o.optString("c").ifEmpty { null }?.toCharArray())
+      }
+      when (r) {
+        is Opened.Ok -> r.value
+        Opened.Corrupt -> {
+          // That card only; the app mirrors it again.
+          val ed = prefs.edit().remove(CARD_PREFIX + id)
+          try {
+            writeCards(readCards().filter { it.id != id }, ed)
+          } catch (_: Exception) {
+          }
+          ed.commit()
+          cachedCards = null
+          markResyncNeeded()
+          null
+        }
+        Opened.KeyLost -> null
+      }
+    } catch (_: Exception) {
+      null
     }
   }
 
@@ -1070,6 +1239,9 @@ internal object StoreKeys {
 
   fun pendingKeys(all: Collection<String>): List<String> =
     all.filter { it == "pending_index" || it.startsWith("pending.") }
+
+  fun cardKeys(all: Collection<String>): List<String> =
+    all.filter { it == "card_index" || it.startsWith("card.") }
 }
 
 data class CredentialInput(

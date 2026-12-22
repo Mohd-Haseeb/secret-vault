@@ -67,6 +67,22 @@ function bytes(b64: string): Uint8Array<ArrayBuffer> {
   }
 }
 
+/**
+ * App versions up to December 2026 wrote `data` as {"0":12,"1":255,…} instead of base64. Every
+ * byte is there. Port of `readLegacyData` in the app's src/backup/backupCrypto.ts.
+ */
+function readLegacyData(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const source = value as Record<string, unknown>;
+  const out = new Uint8Array(Object.keys(source).length);
+  for (let i = 0; i < out.length; i += 1) {
+    const byte = source[i];
+    if (!intIn(byte, 0, 255)) return null;
+    out[i] = byte;
+  }
+  return out.length > 0 ? bytesToBase64(out) : null;
+}
+
 /** Validates the envelope (no decryption). Throws BackupError. */
 export function parseBackupFile(text: string, format: EnvelopeFormat = BACKUP_FORMAT): BackupFile {
   let parsed: unknown;
@@ -80,6 +96,7 @@ export function parseBackupFile(text: string, format: EnvelopeFormat = BACKUP_FO
     throw new BackupError('invalid-format');
   }
   if (!intIn(file.version, 1, 2)) throw new BackupError('unsupported-version');
+  if (typeof file.data !== 'string') file.data = readLegacyData(file.data);
 
   const kdf = file.kdf as Record<string, unknown> | null | undefined;
   const cipher = file.cipher as Record<string, unknown> | null | undefined;
@@ -208,6 +225,23 @@ export async function encryptChangesFile(
     data: bytesToBase64(sealed.slice(0, sealed.length - 16)),
   };
   return JSON.stringify(file, null, 2);
+}
+
+/**
+ * The backup without the phone's attached files (`attachments`, megabytes of separately
+ * encrypted bytes the extension never opens): chrome.storage.local only holds 10 MB. The
+ * encrypted vault itself is untouched. Text without that field is returned as it is.
+ */
+export function withoutAttachments(text: string): string {
+  if (!text.includes('"attachments"')) return text;
+  try {
+    const file = JSON.parse(text) as Record<string, unknown> | null;
+    if (!file || typeof file !== 'object' || !('attachments' in file)) return text;
+    delete file.attachments;
+    return JSON.stringify(file, null, 2);
+  } catch {
+    return text;
+  }
 }
 
 /** Parses and decrypts a backup file with its password. */

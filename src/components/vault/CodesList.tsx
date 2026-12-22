@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useIsFocused } from '@react-navigation/native';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityActionEvent,
@@ -13,6 +14,7 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
+import { RootStackParamList } from '../../navigation/types';
 import { tile } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
 import { SecretSummary, TotpParams } from '../../types';
@@ -177,6 +179,8 @@ const CodesList: React.FC<Props> = ({
   const sessionLocked = useVaultState((s) => s.sessionLocked);
   const lockVersion = useVaultState((s) => s.lockVersion);
   const isFocused = useIsFocused();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const importCodes = useCallback(() => navigation.navigate('TotpScan', { mode: 'import' }), [navigation]);
   const [codes, setCodes] = useState<Record<string, TotpParams> | null>(null);
   /** idle: not asked yet; asking: prompt or reads in flight; declined: auth cancelled. */
   const [phase, setPhase] = useState<'idle' | 'asking' | 'declined'>('idle');
@@ -276,6 +280,7 @@ const CodesList: React.FC<Props> = ({
       >
         <Button title="Scan QR code" icon="qr-code-outline" size="lg" onPress={onScan} />
         <Button title="Enter setup key" variant="secondary" icon="keypad-outline" onPress={onEnterKey} />
+        <Button title="Import from Google Authenticator" variant="tertiary" onPress={importCodes} />
       </EmptyState>
     );
   } else if (entries.length === 0) {
@@ -306,6 +311,17 @@ const CodesList: React.FC<Props> = ({
       keyExtractor={(item) => item.id}
       extraData={now}
       ListHeaderComponent={header ?? undefined}
+      ListFooterComponent={
+        !empty && codes && !query.trim() ? (
+          <Button
+            title="Import from Google Authenticator"
+            icon="download-outline"
+            variant="tertiary"
+            onPress={importCodes}
+            style={styles.importButton}
+          />
+        ) : undefined
+      }
       ListEmptyComponent={
         empty ?? (
           <View style={styles.waiting} accessible accessibilityLabel="Showing your codes…" accessibilityLiveRegion="polite">
@@ -328,6 +344,7 @@ export default CodesList;
 
 const useStyles = makeStyles(({ colors, textStyles }) => ({
   flex: { flex: 1 },
+  importButton: { marginTop: 12, alignSelf: 'center' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -3,14 +3,18 @@
  * extension. The relying party is the extension itself (its origin), so the credential works
  * nowhere else. The PRF output goes straight to the worker, which uses it to unwrap the vault
  * key (src/background/device.ts).
+ *
+ * Not in Firefox: it doesn't accept an extension's own origin as a relying party, and claiming
+ * a web domain instead would need access to that site.
  */
 import { base64ToBytes, bytesToBase64 } from './base64';
+import { browserName, isFirefox } from './browser';
 import type { DeviceUnlockInfo } from './messages';
 
 type PrfResults = { prf?: { enabled?: boolean; results?: { first?: BufferSource } } };
 
-export async function deviceUnlockSupported(): Promise<boolean> {
-  return typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
+export function deviceUnlockSupported(): boolean {
+  return !isFirefox() && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
 function toBytes(source: BufferSource): Uint8Array<ArrayBuffer> {
@@ -86,7 +90,7 @@ export function describeDeviceError(error: unknown): string {
     if (error.name === 'NotAllowedError') return 'Cancelled, or the check timed out.';
     if (error.name === 'InvalidStateError') return 'This authenticator is already set up.';
     if (error.name === 'NotSupportedError') return "This computer can't do that check.";
-    if (error.name === 'SecurityError') return 'Chrome refused the request.';
+    if (error.name === 'SecurityError') return `${browserName()} refused the request.`;
   }
   return error instanceof Error ? error.message : 'Something went wrong.';
 }

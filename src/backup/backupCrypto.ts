@@ -29,6 +29,11 @@ import { utf8Decode } from '../utils/utf8';
  *   data:   <b64 ciphertext, WITHOUT tag>
  * }
  * Decrypt anywhere: AES-256-GCM(key, iv, aad=utf8(cipher.aad), ciphertext||tag).
+ *
+ * A backup of entries with attached files also has `attachments: { "<id>": <b64> }` beside
+ * `data`: each file as it is stored on the phone, already encrypted with its own key (the key
+ * is in the encrypted payload, see attachmentCrypto.ts), so nothing is encrypted twice.
+ * Optional and additive: no version bump, and readers that don't know the field ignore it.
  */
 export const BACKUP_FORMAT = 'secret-vault-backup';
 /**
@@ -63,6 +68,11 @@ export { MIN_BACKUP_PASSWORD_LENGTH } from './constants';
 
 export type BackupErrorCode =
   | 'invalid-format'
+  /** Nothing in the file, or it stops before its end: a copy or upload that didn't finish. */
+  | 'empty-file'
+  | 'incomplete-file'
+  /** Failed before the password was even tried; says nothing about the password. */
+  | 'cannot-open'
   | 'unsupported-version'
   | 'wrong-password';
 
@@ -83,7 +93,11 @@ export type EncryptBackupOptions = {
   kdf?: 'pbkdf2' | 'argon2id';
   iterations?: number;
   argon2?: Argon2Params;
+  /** Sealed attached files by id; left out of the file when empty. */
+  attachments?: SealedAttachments;
 };
+
+export type SealedAttachments = Record<string, string>;
 
 export type BackupKdfV1 = { name: string; iterations: number; salt: string };
 export type BackupKdfV2 = { name: string; t: number; m: number; p: number; salt: string };
@@ -94,6 +108,7 @@ export type BackupFileV1 = {
   kdf: BackupKdfV1;
   cipher: { name: string; iv: string; tag: string; aad?: string };
   data: string;
+  attachments?: SealedAttachments;
 };
 
 export type BackupFileV2 = {
@@ -102,6 +117,7 @@ export type BackupFileV2 = {
   kdf: BackupKdfV2;
   cipher: { name: string; iv: string; tag: string; aad?: string };
   data: string;
+  attachments?: SealedAttachments;
 };
 
 export type BackupFile = BackupFileV1 | BackupFileV2;
@@ -211,17 +227,39 @@ async function sealBackupPayload(
     tagLength: 16,
     additionalData: new TextEncoder().encode(aad),
   });
+  // Not `ciphertext({ encoding: 'base64' })`: expo-crypto's native code (58.0.9, both platforms)
+  // calls that option `outputFormat`, ignores `encoding` and returns bytes. JSON.stringify then
+  // wrote them as an object, in a file no version could restore (see readLegacyData).
+  const data: unknown = await sealed.ciphertext({ includeTag: false });
+  if (!ArrayBuffer.isView(data)) throw new Error('Unexpected ciphertext type');
   return {
     iv: await sealed.iv('base64'),
     tag: await sealed.tag('base64'),
-    data: await sealed.ciphertext({ includeTag: false, encoding: 'base64' }),
+    data: bytesToBase64(data as Uint8Array),
   };
+}
+
+/**
+ * Opens a backup that was just made, the way a restore would, before anyone relies on it: a
+ * mistake in how it is written must fail now, not on the day it is needed. Attached files are
+ * left out (each was sealed and checked when it was added).
+ */
+async function serializeChecked(
+  file: BackupFile,
+  keyBytes: Uint8Array,
+  plaintext: string,
+): Promise<string> {
+  const { attachments: _attachments, ...core } = file;
+  const opened = await openSealed(parseBackupFile(JSON.stringify(core), file.format), keyBytes);
+  if (opened !== plaintext) throw new Error('The new backup does not read back the same');
+  return JSON.stringify(file, null, 2);
 }
 
 /** Encrypts with an already derived key (fresh random IV) and returns the serialized v1 backup file. Does not wipe `material`. */
 export async function encryptBackupWithKey(
   plaintext: string,
   material: BackupKeyMaterial,
+  attachments?: SealedAttachments,
 ): Promise<string> {
   const { iv, tag, data } = await sealBackupPayload(plaintext, material.key, BACKUP_AAD);
   const file: BackupFileV1 = {
@@ -239,8 +277,13 @@ export async function encryptBackupWithKey(
       aad: BACKUP_AAD,
     },
     data,
+    ...sealedField(attachments),
   };
-  return JSON.stringify(file, null, 2);
+  return serializeChecked(file, material.key, plaintext);
+}
+
+function sealedField(attachments: SealedAttachments | undefined) {
+  return attachments && Object.keys(attachments).length > 0 ? { attachments } : {};
 }
 
 /** Encrypts `plaintext` (UTF-8 string) with Argon2id + AES-256-GCM and returns a serialized v2 backup file. */
@@ -248,6 +291,7 @@ export async function encryptBackupV2(
   plaintext: string,
   password: string,
   params: Argon2Params = {},
+  attachments?: SealedAttachments,
 ): Promise<string> {
   const t = params.t ?? DEFAULT_ARGON2_T;
   const m = params.m ?? DEFAULT_ARGON2_M;
@@ -273,8 +317,9 @@ export async function encryptBackupV2(
         aad: BACKUP_AAD_V2,
       },
       data,
+      ...sealedField(attachments),
     };
-    return JSON.stringify(file, null, 2);
+    return await serializeChecked(file, keyBytes, plaintext);
   } finally {
     keyBytes.fill(0);
   }
@@ -287,13 +332,14 @@ export async function encryptBackup(
   iterationsOrOptions: number | EncryptBackupOptions = DEFAULT_ITERATIONS,
 ): Promise<string> {
   if (typeof iterationsOrOptions === 'object' && iterationsOrOptions !== null) {
+    const { attachments } = iterationsOrOptions;
     if (iterationsOrOptions.kdf === 'argon2id') {
-      return encryptBackupV2(plaintext, password, iterationsOrOptions.argon2);
+      return encryptBackupV2(plaintext, password, iterationsOrOptions.argon2, attachments);
     }
     const iterations = iterationsOrOptions.iterations ?? DEFAULT_ITERATIONS;
     const material = await createBackupKeyMaterial(password, iterations);
     try {
-      return await encryptBackupWithKey(plaintext, material);
+      return await encryptBackupWithKey(plaintext, material, attachments);
     } finally {
       material.key.fill(0);
     }
@@ -310,13 +356,36 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+/**
+ * App versions up to December 2026 wrote `data` as {"0":12,"1":255,…} instead of base64 (see
+ * sealBackupPayload). Every byte is there, so those files are read too. Null when it is neither.
+ */
+function readLegacyData(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const source = value as Record<string, unknown>;
+  const out = new Uint8Array(Object.keys(source).length);
+  for (let i = 0; i < out.length; i += 1) {
+    const byte = source[i];
+    if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) return null;
+    out[i] = byte;
+  }
+  return out.length > 0 ? bytesToBase64(out) : null;
+}
+
+/** Text that isn't valid JSON but starts like one of our files was cut off. */
+function startsLikeBackup(text: string, format: EnvelopeFormat): boolean {
+  const start = text.slice(0, 200).trimStart();
+  return start.startsWith('{') && start.includes(`"${format}"`);
+}
+
 /** Validates and parses the v1 or v2 envelope (no decryption). */
 export function parseBackupFile(text: string, format: EnvelopeFormat = BACKUP_FORMAT): BackupFile {
+  if (text.length < 200 && text.trim() === '') throw new BackupError('empty-file');
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new BackupError('invalid-format');
+    throw new BackupError(startsLikeBackup(text, format) ? 'incomplete-file' : 'invalid-format');
   }
   const file = parsed as Record<string, unknown> | null;
   if (!file || typeof file !== 'object' || Array.isArray(file) || file.format !== format) {
@@ -330,6 +399,7 @@ export function parseBackupFile(text: string, format: EnvelopeFormat = BACKUP_FO
   ) {
     throw new BackupError('unsupported-version');
   }
+  if (typeof file.data !== 'string') file.data = readLegacyData(file.data);
 
   const kdf = file.kdf as Record<string, unknown> | null | undefined;
   const cipher = file.cipher as Record<string, unknown> | null | undefined;
@@ -397,9 +467,16 @@ async function openSealed(file: BackupFile, keyBytes: Uint8Array): Promise<strin
   const ivBytes = base64ToBytes(file.cipher.iv);
   const tagBytes = base64ToBytes(file.cipher.tag);
   const dataBytes = base64ToBytes(file.data);
+  let key: AESEncryptionKey;
+  let sealed: AESSealedData;
   try {
-    const key = await AESEncryptionKey.import(keyBytes);
-    const sealed = AESSealedData.fromParts(ivBytes, dataBytes, tagBytes);
+    key = await AESEncryptionKey.import(keyBytes);
+    sealed = AESSealedData.fromParts(ivBytes, dataBytes, tagBytes);
+  } catch {
+    // Not reported as a wrong password: a bug here once looked like one on every restore.
+    throw new BackupError('cannot-open');
+  }
+  try {
     const plain = await aesDecryptAsync(sealed, key, {
       additionalData: new TextEncoder().encode(file.cipher.aad ?? defaultAad(file)),
     });
@@ -432,6 +509,15 @@ export async function decryptBackup(
   password: string,
   format: EnvelopeFormat = BACKUP_FORMAT,
 ): Promise<string> {
+  return (await openBackup(text, password, format)).plaintext;
+}
+
+/** Like decryptBackup, and also returns the parsed envelope (its sealed attachments). */
+export async function openBackup(
+  text: string,
+  password: string,
+  format: EnvelopeFormat = BACKUP_FORMAT,
+): Promise<{ plaintext: string; file: BackupFile }> {
   const file = parseBackupFile(text, format);
   const saltBytes = base64ToBytes(file.kdf.salt);
   // expo-crypto's native fromParts takes the tag only as bytes or a length (Android
@@ -450,8 +536,18 @@ export async function decryptBackup(
         })
       : await deriveBackupKey(password, saltBytes, file.kdf.iterations);
   try {
-    return await openSealed(file, keyBytes);
+    return { plaintext: await openSealed(file, keyBytes), file };
   } finally {
     keyBytes.fill(0);
   }
+}
+
+/** The sealed text of one attached file in a parsed backup, if it is there. */
+export function sealedAttachment(file: BackupFile, id: string): string | undefined {
+  const all = file.attachments as unknown;
+  if (!all || typeof all !== 'object' || !Object.prototype.hasOwnProperty.call(all, id)) {
+    return undefined;
+  }
+  const value = (all as Record<string, unknown>)[id];
+  return typeof value === 'string' ? value : undefined;
 }

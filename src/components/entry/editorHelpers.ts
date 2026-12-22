@@ -1,5 +1,6 @@
 import type { TextInputProps } from 'react-native';
 import { EntryField, EntryKind } from '../../types';
+import { RECOVERY_CODES_KEY } from '../../vault/recoveryCodes';
 import { ENTRY_TEMPLATES } from '../../vault/templates';
 
 /** Opt out of OS / third-party autofill so other managers don't fill our own form. */
@@ -13,9 +14,11 @@ export const ALL_TEMPLATE_FIELD_KEYS = new Set(
   Object.values(ENTRY_TEMPLATES).flatMap((t) => t.fields.map((f) => f.key)),
 );
 
-export const ALL_TEMPLATE_SECRET_KEYS = new Set(
-  Object.values(ENTRY_TEMPLATES).flatMap((t) => t.secretFields.map((f) => f.key)),
-);
+export const ALL_TEMPLATE_SECRET_KEYS = new Set([
+  ...Object.values(ENTRY_TEMPLATES).flatMap((t) => t.secretFields.map((f) => f.key)),
+  // Logins only, with its own editor area rather than a template input.
+  RECOVERY_CODES_KEY,
+]);
 
 /** Keeps custom fields (and current template fields) while dropping stale template keys from another kind. */
 export function isCustomOrTemplateField(

@@ -38,8 +38,25 @@ npx expo-doctor
   (normal and incognito) and an app; check the prompt names the site/app
 - autofill: "Use a different autofill service" switches back to Google Password Manager
 - autofill: edit/delete a login and confirm suggestions update
+- autofill: with "Fill payment cards" on, pay on a test checkout page in Chrome and in an app; the
+  prompt names the site, and only the card fields are filled
+- vault password: set one; the phone's PIN must open neither the app, autofill nor the sign-in sheet.
+  Add a fingerprint in system settings: only the password works until biometrics are turned on again.
+  Five wrong passwords start a wait that survives killing the app and ends on time with the screen off
+- vault password on iPhone: with lock timeout "Immediately", cancel Face ID on a reveal; the password
+  prompt must appear, not the lock screen. After five wrong tries, erase the vault from the lock
+  screen: the app restarts empty, and an earlier backup restores
+- attached files: add a photo and a PDF, open both, lock the app and check they closed; back up,
+  delete the entry permanently, restore, and open them again
+- Google Authenticator: export more than 10 accounts (two QR codes) and import them; codes match
+- move to a new phone: send the file with Quick Share and restore it with the code
+- emergency sheet: print or save the PDF; it fits one page
+- reminders: turn on, allow notifications, add a card that expires in 31 days, set the date forward
+- display size: change it while the app is open; no clipped text
+- wallpaper colours (Android 12+): readable in light and dark with a pale and a bright wallpaper
 - password generator and strength meter
-- backup: export a backup, "Check file without restoring" shows the right entry count, delete
+- backup: save a backup to the phone, and send one to Drive with "Send to another app" (its size
+  there must match); for both, "Check file without restoring" shows the right entry count, delete
   an entry and restore the file (the entry comes back); restore an automatic backup file too
 - restart the Android device and reopen the app
 - verify previously saved secrets still load after reboot

@@ -48,6 +48,13 @@ export function entrySubtitle(entry: SecretSummary): string {
     const rp = entry.fields?.find((f) => f.key === 'rpId')?.value;
     return [rp, entry.username].filter(Boolean).join(' · ') || ENTRY_TEMPLATES.passkey.title;
   }
+  if (entry.kind === 'identity') {
+    const value = (key: string) => entry.fields?.find((f) => f.key === key)?.value;
+    const type = ENTRY_TEMPLATES.identity.fields
+      .find((f) => f.key === 'docType')
+      ?.options?.find((o) => o.value !== 'other' && o.value === value('docType'))?.label;
+    return [type ?? ENTRY_TEMPLATES.identity.title, value('holder')].filter(Boolean).join(' · ');
+  }
   return entry.username || entry.collection || ENTRY_TEMPLATES[resolveEntryKind(entry)].title;
 }
 

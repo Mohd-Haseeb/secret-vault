@@ -57,6 +57,8 @@ describe('settingsStorage', () => {
       autofillCopyTotp: true,
       autofillOfferSave: true,
       autoBackupEnabled: false,
+      autofillCards: false,
+      expiryReminders: false,
     });
   });
 

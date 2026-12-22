@@ -29,7 +29,9 @@ This repository is a local-only secret manager mobile app built with Expo, React
     `useUndoBuffer`, `useClipboard`, `useRevealActions`, `useAutofillSync`, `usePasskeySync`
     (sync-before-wipe), `usePendingSaves` (one-tap saves), `useEntryActions`, `useMergeEntries`,
     `usePasswordHealth`, `useBackupActions`, `useImportActions`, `useWifiActions`,
-    `useIndexRecovery`, `useAutofillActions`, `useBrowserChanges` (changes from Chrome). Pure helpers in `provider/helpers.ts`, lazy
+    `useIndexRecovery`, `useAutofillActions`, `useBrowserChanges` (changes from Chrome),
+    `useVaultGate` (vault password), `useHealthIgnored`, `useTotpImport`, `useAttachments`, `useCardAutofill`,
+    `useExpiryReminders`. Pure helpers in `provider/helpers.ts`, lazy
     module loaders in `provider/lazyModules.ts`. Hooks `lockNow` needs (activity, undo, import
     preview) are called before it. Add new actions as a hook there, not inline in the core
 - `src/storage/vaultStorage.ts`
@@ -43,6 +45,11 @@ This repository is a local-only secret manager mobile app built with Expo, React
   - drives tablet / Android desktop-windowing layouts; based on window size, not device
 - `plugins/withDesktopWindowing.js`
   - declares density/fontScale config changes so text survives desktop-mode display moves
+- `src/components/app/DisplayRemount.tsx`
+  - remounts the navigator (its state is kept) and the lock screen when the density or font size
+    changes, because React Native keeps the old text measurements. Waits while the vault is locked
+    or a screen in `TYPED_INPUT_ROUTES` is open: add new screens that hold typed input there, and
+    to `PENDING_SAVE_HOLD_ROUTES` in `PendingSaveSheet.tsx`
 - `plugins/withReleaseSigning.js`
   - adds Android release signing on every prebuild (credentials from `~/.gradle/gradle.properties`)
 - `plugins/withReleaseNoNetwork.js`
@@ -74,7 +81,7 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - `targets/autofill/` + `plugins/withIosAutofill.js`
   - iOS AutoFill Credential Provider extension (built only with `IOS_AUTOFILL=1`)
 - `src/vault/templates.ts`
-  - entry kinds (login, card, wifi, apiKey, note, secret) and their fields
+  - entry kinds (login, card, wifi, apiKey, sshKey, bank, identity, note, secret) and their fields
 - `src/import/`
   - CSV parser (`csv.ts`), format detection + mapping (`formats.ts`), duplicate/label planning
     (`plan.ts`); pure functions, used lazily by `VaultProvider.previewImport/commitImport`
@@ -103,9 +110,15 @@ This repository is a local-only secret manager mobile app built with Expo, React
   writer); bulk secret reads use `mapWithConcurrency` from `src/utils/async.ts`
 - `src/theme.ts`
   - light and dark palettes (same tokens), text styles per scheme, spacing, radius, layout
+- `src/materialYou.ts` + `modules/system-colors/`
+  - Android 12+: maps the wallpaper's tonal palettes onto `ThemeColors`, moving tones until they
+    meet the brand contrast rules. On by default; Settings → Appearance turns it off
+    (AsyncStorage `ui.wallpaperColors`). iOS and older Android keep the brand colours. A new
+    colour token needs a mapping here
 - `src/theming.tsx`
   - `ThemeProvider` (Settings → Appearance: System/Light/Dark, AsyncStorage `ui.appearance`,
     applied with `Appearance.setColorScheme`), `useTheme()`, `makeStyles()`, `ForcedTheme`.
+    `makeStyles` caches per `Theme` object: never cache colours by light/dark alone
     Components never import colours from `theme.ts`; see `docs/DESIGN.md`
 - `src/components/ui/`
   - design-system primitives (Section, ListRow, Button, TextField, Sheet, ...); see
@@ -139,6 +152,26 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - The vault starts locked on cold start when device auth is available, and locks again after
   leaving the foreground per the lock timeout (measured by timestamps, not JS timers)
 
+### Vault password (optional): an explicit, user-requested change to the model
+
+Full design in `docs/VAULT_PASSWORD.md`. In short:
+
+- Settings → Vault password. While it's on, the phone's PIN, pattern or password is never
+  accepted: unlocking, every gated action and Android autofill take a fingerprint or face enrolled
+  when it was turned on, or the vault password
+- It is an access gate, not a second layer of encryption. No reset, not in backups
+- `ensureAccess` / `ensureStrongAccess` handle it; never call `expo-local-authentication` directly.
+  Native code goes through `VaultAuthenticator`, never its own `BiometricPrompt`
+- A record that can't be read keeps the vault locked. A failed autofill update must not
+- Sending the verifier to native on load uses `'keep'`: re-creating the biometric key there would
+  trust fingerprints added since
+- iOS: autofill is turned off while it's on (the extension only knows the phone's own prompt);
+  checked again on every launch
+- iOS: after five wrong tries the lock screen offers to erase everything (`useEraseVault`), because
+  the Keychain outlives the app. Anything new that stores data must be covered by `eraseVaultStorage`
+- Never start a gated action from inside an open sheet on iOS: close it first, or the password
+  prompt can't appear
+
 ### Recently deleted (trash)
 
 - Deleting an entry is a soft delete: its index entry gets `deletedAt` and its values stay
@@ -162,7 +195,8 @@ websites) are **copied** into a second on-device store owned by the native autof
 - encrypted with a non-exportable Android Keystore AES-256-GCM key
 - metadata (label, username, websites) and passwords encrypted separately, so matching never
   decrypts passwords
-- every fill requires device auth (biometric or screen lock), regardless of the in-app
+- every fill requires device auth (biometric or screen lock, or the vault password when one is
+  set), regardless of the in-app
   "require auth on reveal" setting; devices without a screen lock can't use autofill
 - code-only logins are mirrored with an empty password and `hasPassword: false` in the native
   index: offered for 2FA fields only, never in password fills, the "Search Secret Vault…" picker
@@ -319,6 +353,57 @@ requires device auth. No network, no Digital Asset Links fetch.
   (a crash leaves orphan keys, never a listed entry without its value); a passkey without its key
   is left out of backups
 
+### Card autofill (Android): an explicit, opt-in change to the model
+
+- Settings → Autofill → Fill payment cards (`autofillCards`, default off; needs autofill on, always
+  authenticates). Number, expiry, name and security code are copied to the native store; never the
+  PIN, custom fields or notes. Turning it, or autofill, off wipes the copies
+- The card index (label, last four digits, name, expiry) and the per-card secrets are separate
+  encrypted blobs in the autofill store; listing cards never decrypts a number
+- `src/vault/provider/cardMirror.ts` serialises every native card write and reconciles the store
+  with the vault by revision (create, edit, trash, restore, undo, import, backup restore). Don't add
+  another card write path
+- A card form needs a card-number field or two `cc-*` / autofill-hint fields; names are only guessed
+  inside one, never for gift, loyalty or ID cards. A card's security code is never treated as a
+  login password or 2FA field
+- Cards aren't tied to a site, so the prompt always names the requester (and the page around a
+  payment frame). Only the number's frame or the page itself is filled; plain http asks first. No
+  save prompt for cards. Not on iOS
+
+### Expiry reminders: opt-in, local, value-free
+
+- Settings → Reminders (`expiryReminders`, default off). `src/vault/reminderPlan.ts` (pure) turns
+  entries into times: cards 30 days before, ID documents 180 and 30 days before, API keys at one year
+- `Reminders.kt` sets inexact alarms and posts one fixed text that names nothing. Only the times are
+  stored natively (`secret_vault_reminders`). iOS uses local notifications (not compiled yet)
+- Tapping it only opens the app. Once unlocked, a dismissible banner on the vault list says what is
+  due (`useDueReminders`, `dueEntries`). Don't add a deep link to Password health or any screen that
+  shows entries: any app or website can open `secretvault://` links
+- Not `expo-notifications`: it pulls in Firebase. Permissions: `POST_NOTIFICATIONS`,
+  `RECEIVE_BOOT_COMPLETED`; don't add exact alarms
+
+### Attached files
+
+- Any entry except passkeys. Limits in `src/vault/attachmentLimits.ts`: 5 MB a file, 20 MB for all
+  files, 20 per entry
+- Each file has its own random AES-256-GCM key, with the attachment id as AAD
+  (`src/backup/attachmentCrypto.ts`). Ciphertext: `documentDirectory/.attachments/<id>`. Metadata:
+  `SecretSummary.attachments`. Keys: `attkeys.<entryId>` in `expo-secure-store`
+- Write order is ciphertext, key, metadata; delete in reverse. A save of a stored entry keeps
+  its stored list (the caller's may be stale); only `patchAttachments`, or a restore or merge with
+  `replaceAttachments`, changes it. Orphans are swept after a day, and never once
+  an index repair snapshot exists
+- Decrypted copies live in `cache/opened-attachments/`, cleared on lock and at launch. Opening in
+  another app hands it a copy, and the UI says so first
+- Backups carry the sealed bytes in an optional top-level `attachments` field and the keys inside the
+  encrypted payload (additive, no version bump). A backup that would miss a file is not made; a
+  restore checks each file and reports the ones it couldn't bring back
+
+### Recovery codes
+
+One secret field on logins, `recoveryCodes`: one code per line, used ones prefixed `[x] `
+(`src/vault/recoveryCodes.ts`). Shown behind auth like any secret field.
+
 ### Encrypted backup: an explicit change to the model
 
 Backup & restore writes ONE file containing every secret (values, template fields, 2FA
@@ -339,13 +424,28 @@ secrets, password history), encrypted with a user-chosen password:
   base64-string tag despite the typings, which once made every restore fail as "wrong
   password". The Jest mock (`__tests__/support/expoCryptoMock.js`) enforces the same rule.
   Plaintext is decoded with `utf8Decode` (`src/utils/utf8.ts`), not a bare `TextDecoder`
+- `ciphertext()` is asked for bytes, which the app encodes itself: expo-crypto documents an
+  `encoding` option that its native code calls `outputFormat` and ignores (58.0.9, Android and
+  iOS). Until Dec 2026 every backup was therefore written with `data` as `{"0":12,"1":255,…}`,
+  which no version could restore. `readLegacyData` (app and extension) still opens those files:
+  keep it. The Jest mock ignores `encoding` like the native code
+- every new backup is opened again before it is handed out (`serializeChecked`); don't skip that
 - restore derives the index flags (`hasTotp`, `secretFieldKeys`, `historyCount`, `codeOnly`)
   from the restored values; `needsReview` is never written to or read from a backup
 - export requires device auth whenever the device has a screen lock (without one there is
   nothing to prompt with); minimum backup password length is 10
 - export reads every value strictly and creates no file if any entry can't be read
-- the app never uploads it; the user shares/stores the file. A forgotten backup password
+- the app never uploads it; the user stores or shares the file. A forgotten backup password
   cannot be recovered
+- Android saves it with the system save dialog (`saveCopy`, `SaveCopy.kt`: ACTION_CREATE_DOCUMENT,
+  no storage permission), reads the copy back and compares it, and reports it saved only when it
+  matches. iOS uses the share sheet, which has Save to Files
+- a shared file stays in `cache/exports/<time>/` for 10 minutes (`clearOldExports`, also at launch
+  and before the next export). Android's share sheet closes as soon as an app is picked, often
+  before that app has read the file: deleting it then gives that app an empty or cut-off backup
+- opening a file tells `empty-file`, `incomplete-file` and `cannot-open` (failed before the password
+  was tried) from `wrong-password`: never blame the password for the others. A damaged entry is
+  left out and counted (`damagedEntries`); it doesn't make the whole file unrestorable
 - this is the second high-value artifact the old "deferred import/export" note warned about,
   so keep the warning UX in `BackupScreen` and never add cloud backups casually (automatic
   local-folder backups exist, see below)
@@ -381,7 +481,8 @@ installs, `AUTO_BACKUP_ENABLED_FOR_NEW_USERS`). Backups are written to a folder 
   path is resolved at write/list time (`iosBackupFolder()`), never taken from the stored
   folder, since the app container path changes across updates. The user may pick a
   cloud-synced folder; the app itself never touches the network.
-- Names `SecretVault-auto-YYYY-MM-DD-HHmm.svbackup` (local time); the newest 5 are kept, only
+- Names `SecretVault-auto-YYYY-MM-DD-HHmm.svbackup` (local time); the newest 5 and one older (up to a month)
+  are kept, only
   files matching that name (or written by the app and tracked) are ever deleted.
 - Scheduling (`src/vault/autoBackupController.ts`): any data change (save, delete, undo,
   restore/import, pending-save apply; deletes count immediately, not after the undo window;
@@ -491,7 +592,8 @@ Xcode Organizer (OS-collected) plus a local log (`src/diagnostics/`):
 ### Other secret storage keys
 
 Per entry, in `expo-secure-store`: `secret.<id>` (primary value), `fields.<id>` (secret
-template fields), `totp.<id>` (otpauth URI), `history.<id>` (up to 10 previous values).
+template fields), `totp.<id>` (otpauth URI), `history.<id>` (up to 10 previous values),
+`attkeys.<id>` (keys of its attached files). `gate*` keys: see `docs/VAULT_PASSWORD.md`.
 Metadata only flags their existence (`secretFieldKeys`, `hasTotp`, `historyCount`).
 A code-only login (`codeOnly`, only with `hasTotp`) stores no primary value.
 Index copies, also in `expo-secure-store`: `local-secret-vault.index.previous` (last-known-good
@@ -536,6 +638,31 @@ without touching their values.
   for device auth, reads every value strictly, saves the kept entry before deleting the others,
   moves the others' passwords into its history (overflow beyond 10 is reported) and has no undo.
 
+- Password health (`src/vault/health.ts`): age is informational and doesn't lower the score (NIST
+  SP 800-63B). Dismissed warnings live on the entry (`healthIgnored`, metadata) and are applied by
+  `applyDismissed`; any code that changes a primary secret must clear them. ID documents warn 180
+  days ahead, cards 60.
+
+### Google Authenticator import
+
+- `src/vault/totpMigration.ts` decodes `otpauth-migration://` QR codes with a strict hand-written
+  protobuf reader: null for anything malformed; counter-based (HOTP), MD5 and too-short accounts
+  are reported, not silently dropped
+- Scanned accounts are secrets: they live only in `src/vault/totpImportSession.ts` (memory), never
+  in route params, and are dropped on lock, on leaving the flow and after saving
+- `src/vault/totpImportPlan.ts` suggests a login only when the match is unambiguous and never
+  replaces an existing code by default. `useTotpImport` always asks for auth, reads passwords
+  strictly and reports partial saves
+
+### Moving to a new phone, and the emergency sheet
+
+- Moving is an ordinary encrypted backup whose password is six random words
+  (`src/vault/transferCode.ts`, about 77 bits), shown on the old phone and held only in screen
+  state. The file stays in the cache until the screen closes, because Quick Share may read it only
+  after the other phone accepts
+- The emergency sheet (`src/vault/emergencySheet.ts`, `expo-print`) is one escaped, self-contained
+  HTML page. It must never contain a secret: passwords are written on it by hand
+
 ### 2FA codes view
 
 `revealAllTotp` reads every entry's otpauth URI after ONE prompt (per "require auth on
@@ -563,7 +690,8 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 
 - Do not add a backend or sync flow unless explicitly requested
 - Do not change the backup format or KDF parameters without versioning (`version` field)
-- The Chrome extension in `extension/` (its own npm project) reads backup files with
+- The browser extension in `extension/` (its own npm project; Chrome, and Firefox 149+ with
+  `npm run build:firefox`) reads backup files with
   ports of `src/backup/backupCrypto.ts`, `backupData.ts`, `isAppPackage`, `totp.ts`, the
   strength meter, health checks, generators and bundled data, and writes changes files that
   `src/backup/changesData.ts` parses: keep them in step when changing the format, payload,
@@ -589,14 +717,21 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 - login fields: username and websites/apps
 - password generator (random or EFF passphrase) and strength meter with an offline
   common-password check
-- Android autofill service (opt-in): fill, save prompt, keyboard suggestions, 2FA fill
+- Android autofill service (opt-in): fill, save prompt, keyboard suggestions, 2FA fill, payment
+  cards (own switch)
+- opt-in reminders before cards, ID documents and API keys are due
 - iOS AutoFill extension (build flag, unverified until a signed CI build)
-- entry templates: login, card, Wi-Fi (QR, share QR image, join on this phone), API key,
-  secure note
+- entry templates: login, card, Wi-Fi (QR, share QR image, join on this phone), API key, SSH key,
+  bank account, ID document, secure note
+- attached files (encrypted, in backups), recovery codes with used marks
 - 2FA (TOTP) codes with QR scanning; a "2FA codes" view (top-left switch on the vault list) and
   code-only logins (2FA key, no password)
 - password history (last 10 values)
-- password health check (common, weak, reused, old) and duplicate merge
+- password health check (common, weak, reused; old for information), dismissible warnings, and
+  duplicate merge
+- optional vault password with biometrics bound to the enrolled fingerprints and faces
+- Google Authenticator import (multi-code exports)
+- guided move to a new phone, printable emergency sheet
 - last viewed / copied / autofilled
 - encrypted backup & restore, backup file check without restoring
 - automatic encrypted backups to a chosen folder (rotating, debounced; Backup screen), backup
@@ -613,14 +748,13 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 - search (multi-word, typo-tolerant, ranked)
 - sorting
 - settings
-- light and dark themes (System / Light / Dark)
+- light and dark themes (System / Light / Dark), wallpaper colours on Android 12+
 - local diagnostic report (Settings → About), Play Console native debug symbols
 - lock overlay
 
 ## Near-term priorities
 
-- stabilize with tests
-- validate real native builds
+- validate real native builds and everything marked unverified in `docs/ROADMAP.md`
 - verify screenshot blocking and auth-on-reveal outside Expo Go
 - polish branding and release flow
 
@@ -652,6 +786,8 @@ npm start
 - iOS "Join on this phone" for Wi-Fi: build with `IOS_WIFI_JOIN=1` once the App ID has the
   Hotspot Configuration capability (otherwise the button is hidden)
 - iOS builds run on GitHub Actions (`.github/workflows/build-ios.yml`); `eas.json` is optional
+- `.github/workflows/test.yml` runs the type check, Jest in three shards and the extension's
+  `npm run check` (Chrome and Firefox builds) on every push and pull request
 - iOS autofill: run the iOS workflow with `ios_autofill: true` once the extension App ID,
   AutoFill capability and its provisioning profile exist (see the workflow inputs/secrets)
 

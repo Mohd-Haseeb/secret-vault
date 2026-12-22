@@ -185,6 +185,16 @@ const ImportScreen: React.FC<Props> = ({ navigation }) => {
               Move your logins in from another password manager. Export a file from that app, then choose it
               here. Everything stays on this phone.
             </Text>
+            <Section title="2FA codes">
+              <ListRow
+                icon="qr-code-outline"
+                title="Google Authenticator"
+                subtitle="In that app: Transfer accounts, then Export accounts. Scan the codes it shows."
+                subtitleLines={4}
+                onPress={() => navigation.navigate('TotpScan', { mode: 'import' })}
+                disabled={busy !== null}
+              />
+            </Section>
             {failed ? (
               <Callout
                 tone="danger"

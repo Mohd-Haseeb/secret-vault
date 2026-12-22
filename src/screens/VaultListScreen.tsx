@@ -500,6 +500,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
   );
   const openSettings = useCallback(() => navigation.navigate('Settings'), [navigation]);
   const openBrowserChanges = useCallback(() => navigation.navigate('BrowserChanges'), [navigation]);
+  const openHealth = useCallback(() => navigation.navigate('PasswordHealth'), [navigation]);
 
   const resetFilters = useCallback(() => {
     setActiveTag(null);
@@ -597,6 +598,8 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
       onOpenBackup={openBackup}
       onOpenSettings={openSettings}
       onOpenBrowserChanges={openBrowserChanges}
+      onOpenEntry={openEntry}
+      onOpenHealth={openHealth}
       style={styles.nudge}
     />
   );

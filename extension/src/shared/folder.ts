@@ -5,7 +5,8 @@
  * writes one file into it: its encrypted changes file (`SecretVault-changes-<id>.svchanges`)
  * for the app to apply. Nothing else in the folder is ever written or deleted.
  * The handle is kept in IndexedDB (handles can't go in chrome.storage); Chrome asks again
- * for access in each browser session.
+ * for access in each browser session. Firefox has no folder picker: `foldersSupported` is
+ * false there, files are picked by hand and the changes file is saved as a download.
  *
  * Pages only: the worker never touches the folder.
  */
@@ -14,7 +15,8 @@ import { send, type CandidateFile, type VaultMeta } from './messages';
 const DB = 'secret-vault';
 const STORE = 'handles';
 const KEY = 'backup-folder';
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
+/** The phone's own limit. A backup with 20 MB of attached files is about 27 MB. */
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 /** Automatic backups ("SecretVault-auto-2026-12-07-0930.svbackup") and manual exports. */
 const BACKUP_NAME = /^(SecretVault-auto-\d{4}-\d{2}-\d{2}-\d{4}|secret-vault-\d{4}-\d{2}-\d{2}[^/]*)\.svbackup$/;
@@ -41,7 +43,12 @@ async function tx<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => I
   }
 }
 
+export function foldersSupported(): boolean {
+  return typeof window.showDirectoryPicker === 'function';
+}
+
 export async function loadFolder(): Promise<FileSystemDirectoryHandle | null> {
+  if (!foldersSupported()) return null;
   const handle = await tx<unknown>('readonly', (s) => s.get(KEY));
   return handle instanceof FileSystemDirectoryHandle ? handle : null;
 }

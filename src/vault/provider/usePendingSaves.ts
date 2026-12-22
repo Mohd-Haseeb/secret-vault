@@ -20,6 +20,7 @@ import {
   createSecretEntry,
   MAX_HISTORY,
   toSecretSummary,
+  withListedAttachments,
 } from '../vaultHelpers';
 import { findLoginForCapture, warn } from './helpers';
 import type { VaultCore } from './types';
@@ -180,6 +181,8 @@ export function usePendingSaves(
                 historyCount: history.length,
                 // A code-only login gains a password.
                 codeOnly: undefined,
+                // Dismissed warnings were about the old password.
+                healthIgnored: undefined,
                 appCerts: certs,
               };
               totp = currentTotp;
@@ -201,7 +204,7 @@ export function usePendingSaves(
             summary = toSecretSummary(entry);
           }
           setEntries((current) => [
-            summary,
+            withListedAttachments(summary, current),
             ...current.filter((entry) => entry.id !== summary.id),
           ]);
           markBackupDirty();
@@ -439,11 +442,13 @@ export function usePendingSaves(
           historyCount: history.length,
           // A code-only login gains a password.
           codeOnly: undefined,
+          // Dismissed warnings were about the old password.
+          healthIgnored: currentSecret === newPassword ? entry.healthIgnored : undefined,
           appCerts: sanitizeAppCerts(unionCerts(entry.appCerts, pending.appCerts), entry.websites),
         };
         await saveSecretEntry({ ...updated, secret: newPassword, history });
         setEntries((current) => [
-          updated,
+          withListedAttachments(updated, current),
           ...current.filter((item) => item.id !== entryId),
         ]);
         const totp = entry.hasTotp ? await loadTotpUri(entryId) : null;

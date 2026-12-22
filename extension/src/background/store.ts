@@ -1,8 +1,9 @@
 /**
- * Persistent storage (chrome.storage.local, on disk): only the backup file exactly as the
- * app wrote it (still encrypted), non-secret facts about it, and settings. Nothing decrypted
- * is ever written here.
+ * Persistent storage (chrome.storage.local, on disk): only the backup file as the app wrote it
+ * (still encrypted, minus its attached files), non-secret facts about it, and settings.
+ * Nothing decrypted is ever written here.
  */
+import { withoutAttachments } from '../shared/backup';
 import {
   AUTO_LOCK_CHOICES,
   CLIPBOARD_CHOICES,
@@ -24,7 +25,10 @@ export async function readVault(): Promise<StoredVault | null> {
 }
 
 export async function writeVault(vault: StoredVault): Promise<void> {
-  await chrome.storage.local.set({ [KEYS.backup]: vault.text, [KEYS.meta]: vault.meta });
+  await chrome.storage.local.set({
+    [KEYS.backup]: withoutAttachments(vault.text),
+    [KEYS.meta]: vault.meta,
+  });
 }
 
 export async function clearVault(): Promise<void> {

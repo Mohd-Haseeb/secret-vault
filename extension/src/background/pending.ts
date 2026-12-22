@@ -8,6 +8,7 @@
  * ("stale") until the user unlocks with the old password again or discards it.
  */
 import { base64ToBytes, bytesToBase64 } from '../shared/base64';
+import { browserName } from '../shared/browser';
 import { MAX_PENDING_CHANGES, withoutHandled, type Change } from '../shared/changes';
 
 const LOG_KEY = 'changes.log';
@@ -118,7 +119,7 @@ export async function device(): Promise<Device> {
   const platform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform;
   const next: Device = {
     id: crypto.randomUUID().replace(/-/g, '').slice(0, 12),
-    name: platform ? `Chrome on ${platform}` : 'Chrome',
+    name: platform ? `${browserName()} on ${platform}` : browserName(),
   };
   await chrome.storage.local.set({ [DEVICE_KEY]: next });
   return next;

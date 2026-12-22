@@ -102,7 +102,7 @@ export const ENTRY_TEMPLATES: Record<EntryKind, EntryTemplate> = {
     kind: 'sshKey',
     title: 'SSH key',
     icon: 'terminal-outline',
-    primaryLabel: 'Private key / recovery codes',
+    primaryLabel: 'Private key',
     primaryMultiline: true,
     primaryIsPassword: false,
     showUsername: true,
@@ -130,6 +130,35 @@ export const ENTRY_TEMPLATES: Record<EntryKind, EntryTemplate> = {
       { key: 'routing', label: 'Routing / SWIFT / BIC' },
     ],
     secretFields: [{ key: 'pin', label: 'PIN', keyboard: 'number-pad' }],
+  },
+  // Passports, driving licences, ID cards. Scans go in as attachments.
+  identity: {
+    kind: 'identity',
+    title: 'ID document',
+    icon: 'id-card-outline',
+    primaryLabel: 'Document number',
+    primaryMultiline: false,
+    primaryIsPassword: false,
+    showUsername: false,
+    showWebsites: false,
+    showTotp: false,
+    fields: [
+      {
+        key: 'docType',
+        label: 'Type',
+        options: [
+          { value: 'passport', label: 'Passport' },
+          { value: 'licence', label: 'Licence' },
+          { value: 'idCard', label: 'ID card' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      { key: 'holder', label: 'Full name' },
+      { key: 'issuer', label: 'Issued by', placeholder: 'Country or authority' },
+      { key: 'issued', label: 'Issue date', placeholder: 'YYYY-MM-DD', keyboard: 'numbers-and-punctuation' },
+      { key: 'expiry', label: 'Expiry date', placeholder: 'YYYY-MM-DD', keyboard: 'numbers-and-punctuation' },
+    ],
+    secretFields: [],
   },
   note: {
     kind: 'note',
@@ -182,6 +211,7 @@ export const ENTRY_KIND_ORDER: EntryKind[] = [
   'apiKey',
   'sshKey',
   'bank',
+  'identity',
   'note',
   'secret',
 ];

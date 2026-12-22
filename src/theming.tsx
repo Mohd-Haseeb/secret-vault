@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Appearance, StyleSheet, useColorScheme } from 'react-native';
+import { Appearance, AppState, StyleSheet, useColorScheme } from 'react-native';
+import { getSystemPalettes, TonalPalettes } from '../modules/system-colors';
+import { materialYouThemes } from './materialYou';
 import { ColorScheme, Theme, themes } from './theme';
 
 /**
@@ -8,8 +10,10 @@ import { ColorScheme, Theme, themes } from './theme';
  *
  * - `useTheme()` gives the current `Theme` (`colors`, `textStyles`, `scheme`, `dark`).
  * - `makeStyles((t) => ({ ... }))` replaces a module-level `StyleSheet.create`; it
- *   returns a hook whose styles are built once per scheme and cached.
- * - `useAppearance()` reads and sets the user's choice (Settings → Appearance).
+ *   returns a hook whose styles are built once per theme and cached.
+ * - `useAppearance()` reads and sets the user's choices (Settings → Appearance).
+ * - On Android 12+ the colours come from the wallpaper (src/materialYou.ts) unless
+ *   turned off; elsewhere they are the brand palettes.
  *
  * The choice is applied with `Appearance.setColorScheme`, so native UI (Android
  * Alert dialogs via values-night, the keyboard, iOS system sheets) follows the
@@ -20,31 +24,70 @@ import { ColorScheme, Theme, themes } from './theme';
 export type AppearancePreference = 'system' | 'light' | 'dark';
 
 const APPEARANCE_KEY = 'ui.appearance';
+/** 'off' once the user goes back to the Secret Vault colours; on by default. */
+const WALLPAPER_KEY = 'ui.wallpaperColors';
 
 // Without a provider (unit tests, isolated renders) everything is dark, the original look.
 const ThemeContext = createContext<Theme>(themes.dark);
+/** Both schemes of the palette in use, for `ForcedTheme`. */
+const ThemeSetContext = createContext<Record<ColorScheme, Theme>>(themes);
 
 type AppearanceContextValue = {
   preference: AppearancePreference;
   setPreference: (preference: AppearancePreference) => void;
+  /** This phone can colour the app from its wallpaper (Android 12+). */
+  wallpaperAvailable: boolean;
+  wallpaperColors: boolean;
+  setWallpaperColors: (on: boolean) => void;
 };
 
 const AppearanceContext = createContext<AppearanceContextValue>({
   preference: 'system',
   setPreference: () => undefined,
+  wallpaperAvailable: false,
+  wallpaperColors: true,
+  setWallpaperColors: () => undefined,
 });
 
 function isPreference(value: unknown): value is AppearancePreference {
   return value === 'system' || value === 'light' || value === 'dark';
 }
 
-async function loadPreference(): Promise<AppearancePreference> {
+type Choices = { preference: AppearancePreference; wallpaperColors: boolean };
+
+async function read(key: string): Promise<string | null> {
   try {
-    const raw = await AsyncStorage.getItem(APPEARANCE_KEY);
-    return isPreference(raw) ? raw : 'system';
+    return await AsyncStorage.getItem(key);
   } catch {
-    return 'system';
+    return null;
   }
+}
+
+async function loadChoices(): Promise<Choices> {
+  const [preference, wallpaper] = await Promise.all([read(APPEARANCE_KEY), read(WALLPAPER_KEY)]);
+  return {
+    preference: isPreference(preference) ? preference : 'system',
+    wallpaperColors: wallpaper !== 'off',
+  };
+}
+
+/** The wallpaper palettes, re-read on each return to the app (that's when they can have changed). */
+function useWallpaperPalettes(): TonalPalettes | null {
+  // Synchronous, so the first frame already has the right colours.
+  const [palettes, setPalettes] = useState(getSystemPalettes);
+  const supported = palettes !== null;
+  useEffect(() => {
+    if (!supported) return undefined;
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      const next = getSystemPalettes();
+      if (!next) return;
+      // Same colours keep the same object, so nothing is rebuilt or re-rendered.
+      setPalettes((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+    });
+    return () => subscription.remove();
+  }, [supported]);
+  return palettes;
 }
 
 function applyToNative(preference: AppearancePreference) {
@@ -65,15 +108,16 @@ export function resolveScheme(
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [preference, setPreferenceState] = useState<AppearancePreference | null>(null);
+  const [choices, setChoices] = useState<Choices | null>(null);
   const system = useColorScheme();
+  const palettes = useWallpaperPalettes();
 
   useEffect(() => {
     let cancelled = false;
-    void loadPreference().then((stored) => {
+    void loadChoices().then((stored) => {
       if (cancelled) return;
-      if (stored !== 'system') applyToNative(stored);
-      setPreferenceState(stored);
+      if (stored.preference !== 'system') applyToNative(stored.preference);
+      setChoices(stored);
     });
     return () => {
       cancelled = true;
@@ -82,23 +126,37 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const setPreference = useCallback((next: AppearancePreference) => {
     applyToNative(next);
-    setPreferenceState(next);
+    setChoices((current) => current && { ...current, preference: next });
     void AsyncStorage.setItem(APPEARANCE_KEY, next).catch(() => undefined);
   }, []);
 
-  const scheme = resolveScheme(preference ?? 'system', system);
+  const setWallpaperColors = useCallback((on: boolean) => {
+    setChoices((current) => current && { ...current, wallpaperColors: on });
+    void AsyncStorage.setItem(WALLPAPER_KEY, on ? 'on' : 'off').catch(() => undefined);
+  }, []);
+
+  const preference = choices?.preference ?? 'system';
+  const wallpaperColors = choices?.wallpaperColors ?? true;
+  const scheme = resolveScheme(preference, system);
+  const set = useMemo(
+    () => (palettes && wallpaperColors ? materialYouThemes(palettes) : themes),
+    [palettes, wallpaperColors],
+  );
+  const wallpaperAvailable = palettes !== null;
   const appearance = useMemo(
-    () => ({ preference: preference ?? 'system', setPreference }),
-    [preference, setPreference],
+    () => ({ preference, setPreference, wallpaperAvailable, wallpaperColors, setWallpaperColors }),
+    [preference, setPreference, wallpaperAvailable, wallpaperColors, setWallpaperColors],
   );
 
-  // Wait for the stored choice (one small AsyncStorage read, behind the splash
-  // screen) so a forced light/dark doesn't flash the other scheme first.
-  if (preference === null) return null;
+  // Wait for the stored choices (two small AsyncStorage reads, behind the splash
+  // screen) so a forced light/dark or the brand colours don't flash something else first.
+  if (choices === null) return null;
 
   return (
     <AppearanceContext.Provider value={appearance}>
-      <ThemeContext.Provider value={themes[scheme]}>{children}</ThemeContext.Provider>
+      <ThemeSetContext.Provider value={set}>
+        <ThemeContext.Provider value={set[scheme]}>{children}</ThemeContext.Provider>
+      </ThemeSetContext.Provider>
     </AppearanceContext.Provider>
   );
 }
@@ -108,7 +166,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
  * over the camera preview, which is dark in both themes.
  */
 export function ForcedTheme({ scheme, children }: { scheme: ColorScheme; children: ReactNode }) {
-  return <ThemeContext.Provider value={themes[scheme]}>{children}</ThemeContext.Provider>;
+  const set = useContext(ThemeSetContext);
+  return <ThemeContext.Provider value={set[scheme]}>{children}</ThemeContext.Provider>;
 }
 
 export function useTheme(): Theme {
@@ -128,7 +187,7 @@ export function useAppearance(): AppearanceContextValue {
  *   }));
  *   function Thing() { const styles = useStyles(); ... }
  *
- * Styles are created once per scheme and reused by every instance.
+ * Styles are created once per theme (scheme and palette) and reused by every instance.
  */
 /** What `StyleSheet.create` accepts (named style objects). */
 type NamedStyles = Parameters<typeof StyleSheet.create>[0];
@@ -136,13 +195,14 @@ type NamedStyles = Parameters<typeof StyleSheet.create>[0];
 export function makeStyles<S extends NamedStyles>(
   factory: (theme: Theme) => S & NamedStyles,
 ): () => Readonly<S> {
-  const cache = new Map<ColorScheme, Readonly<S>>();
+  // Keyed by the theme object: a new wallpaper palette is a new theme, and old ones are collected.
+  const cache = new WeakMap<Theme, Readonly<S>>();
   return function useStyles(): Readonly<S> {
     const theme = useTheme();
-    const cached = cache.get(theme.scheme);
+    const cached = cache.get(theme);
     if (cached) return cached;
     const styles = StyleSheet.create(factory(theme));
-    cache.set(theme.scheme, styles);
+    cache.set(theme, styles);
     return styles;
   };
 }

@@ -1,19 +1,47 @@
 import { useCallback, useRef } from 'react';
 import {
   deleteSecretEntry,
+  loadAttachmentKeys,
   loadPasswordHistory as loadStoredHistory,
   loadProtectedSecretValue,
   loadSecretFields,
   loadTotpUri,
   loadVaultIndex,
+  saveAttachmentKeys,
   saveSecretEntries,
 } from '../../storage/vaultStorage';
-import type { SecretSummary } from '../../types';
+import type { AttachmentMeta, EntryField, SecretSummary } from '../../types';
 import { mergeLogins, type LoginBundle } from '../duplicates';
+import { mergeRecoveryCodes, RECOVERY_CODES_KEY } from '../recoveryCodes';
 import { resolveEntryKind } from '../templates';
 import { warn } from './helpers';
 import type { VaultCore } from './types';
 import type { useAutofillSync } from './useAutofillSync';
+
+/**
+ * mergeLogins keeps the first value of each hidden field, which would lose the other logins'
+ * recovery codes: they are one list, so combine them (used anywhere stays used).
+ */
+function withAllRecoveryCodes(
+  fields: EntryField[],
+  bundles: readonly LoginBundle[],
+): EntryField[] {
+  const values = bundles.flatMap((bundle) =>
+    bundle.secretFields.filter((field) => field.key === RECOVERY_CODES_KEY).map((field) => field.value),
+  );
+  if (values.length < 2) return fields;
+  const value = mergeRecoveryCodes(values);
+  return fields.map((field) => (field.key === RECOVERY_CODES_KEY ? { ...field, value } : field));
+}
+
+/** Every login's attached files, each once. Files are never dropped, even past the per-entry limit. */
+function allAttachments(bundles: readonly LoginBundle[]): AttachmentMeta[] {
+  const byId = new Map<string, AttachmentMeta>();
+  for (const bundle of bundles) {
+    for (const file of bundle.summary.attachments ?? []) byId.set(file.id, file);
+  }
+  return [...byId.values()];
+}
 
 /** Merging duplicate logins into one (always device auth, strict reads, save-before-delete). */
 export function useMergeEntries(
@@ -100,8 +128,17 @@ export function useMergeEntries(
           return { summary, secret: secret ?? '', secretFields, totp, history };
         };
         let bundles: LoginBundle[];
+        let fileKeys: Record<string, string> = {};
         try {
-          bundles = await Promise.all([keepSummary, ...otherSummaries].map(readBundle));
+          const summaries = [keepSummary, ...otherSummaries];
+          bundles = await Promise.all(summaries.map(readBundle));
+          // Only files from the others need their keys moved.
+          if (otherSummaries.some((summary) => summary.attachments?.length)) {
+            const keys = await Promise.all(
+              summaries.map((summary) => loadAttachmentKeys(summary.id, { strict: true })),
+            );
+            fileKeys = Object.assign({}, ...keys.reverse());
+          }
         } catch (error) {
           warn('Failed to read logins for merging', error);
           setStatusMessage({
@@ -111,14 +148,19 @@ export function useMergeEntries(
           return false;
         }
         const merged = mergeLogins(bundles[0], bundles.slice(1), new Date().toISOString());
+        const secretFields = withAllRecoveryCodes(merged.secretFields, bundles);
+        const attachments = allAttachments(bundles);
+        if (attachments.length > 0) merged.summary.attachments = attachments;
         const toSave = {
           ...merged.summary,
           secret: merged.secret,
-          secretFields: merged.secretFields,
+          secretFields,
           totp: merged.totp,
           history: merged.history,
         };
-        await saveSecretEntries([toSave]);
+        // Keys before the metadata that needs them; the others are deleted only afterwards.
+        if (Object.keys(fileKeys).length > 0) await saveAttachmentKeys(keepId, fileKeys);
+        await saveSecretEntries([toSave], { replaceAttachments: true });
         const deleted: string[] = [];
         let deleteFailed = false;
         for (const id of ids) {

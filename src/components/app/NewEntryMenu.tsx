@@ -16,8 +16,9 @@ const DESCRIPTIONS: Record<EntryKind, string> = {
   card: 'Payment card details',
   wifi: 'Network name and password',
   apiKey: 'Token or API credential',
-  sshKey: 'SSH private key, public key or recovery codes',
+  sshKey: 'SSH private key and public key',
   bank: 'IBAN, account and routing numbers, PIN',
+  identity: 'Passport, driving licence or ID card',
   note: 'Private text',
   secret: 'Any single secret value',
 };

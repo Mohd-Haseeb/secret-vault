@@ -5,6 +5,7 @@
  */
 import { fillCard, type CardResult } from '../fill/fillCard';
 import { fillPage, type FillResult } from '../fill/fillPage';
+import { browserName } from '../shared/browser';
 import type { FillCheck, Responses } from '../shared/messages';
 import { matchesWebHost, pageInfo, type PageInfo } from '../shared/sites';
 import { generateTotp, parseTotp } from '../shared/totp';
@@ -25,7 +26,7 @@ export const PAYMENT_FRAME_HOSTS = [
   'checkoutshopper-live.adyen.com',
 ] as const;
 
-const BLOCKED = "Chrome doesn't let extensions fill this page. Copy the value instead.";
+const blocked = () => new Failure(`${browserName()} doesn't let extensions fill this page. Copy the value instead.`);
 
 export async function tabPage(tabId: number): Promise<PageInfo | null> {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -66,7 +67,7 @@ export async function fillLogin(
       args: [{ origin: page.origin, username: entry.username || undefined, password: entry.secret || undefined, totp: code }],
     })
     .catch(() => {
-      throw new Failure(BLOCKED);
+      throw blocked();
     });
   const outcome = { username: false, password: false, totp: false };
   for (const r of results) {
@@ -121,7 +122,7 @@ export async function fillCardInto(
       ],
     })
     .catch(() => {
-      throw new Failure(BLOCKED);
+      throw blocked();
     });
   let fields = 0;
   for (const r of results) fields += (r.result as CardResult | undefined)?.fields ?? 0;

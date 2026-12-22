@@ -10,26 +10,37 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { AppState, AppStateStatus } from 'react-native';
+import { AppState, AppStateStatus, Platform } from 'react-native';
 import {
   defaultVaultSettings,
   loadVaultSettings,
   saveVaultSettings,
 } from '../storage/settingsStorage';
 import { loadVaultIndex, MetadataPatch, purgeExpiredTrash } from '../storage/vaultStorage';
-import { SecretSummary, StatusMessage, VaultSettings } from '../types';
+import {
+  SecretSummary,
+  StatusMessage,
+  VaultGateStatus,
+  VaultPasswordResult,
+  VaultSettings,
+} from '../types';
 import { VaultActions, VaultContextValue, VaultState } from './contract';
 import { createStore, shallowEqual, Store, useStoreSelector } from './store';
 import { useAutoBackup } from './useAutoBackup';
 import { warn } from './provider/helpers';
-import { clearWifiQrImagesIfLoaded } from './provider/lazyModules';
+import { clearOpenedAttachmentsIfLoaded, clearWifiQrImagesIfLoaded } from './provider/lazyModules';
 import type { VaultCore } from './provider/types';
 import { useActivity } from './provider/useActivity';
+import { useAttachments } from './provider/useAttachments';
 import { useAutofillActions } from './provider/useAutofillActions';
 import { useAutofillSync } from './provider/useAutofillSync';
 import { useBackupActions } from './provider/useBackupActions';
+import { useCardAutofill } from './provider/useCardAutofill';
 import { useClipboard } from './provider/useClipboard';
 import { useEntryActions } from './provider/useEntryActions';
+import { useEraseVault } from './provider/useEraseVault';
+import { useExpiryReminders } from './provider/useExpiryReminders';
+import { useHealthIgnored } from './provider/useHealthIgnored';
 import { useImportActions, useImportPreview } from './provider/useImportActions';
 import { useIndexRecovery } from './provider/useIndexRecovery';
 import { useMergeEntries } from './provider/useMergeEntries';
@@ -37,7 +48,9 @@ import { PASSKEY_RESYNC_MS, usePasskeySync } from './provider/usePasskeySync';
 import { usePasswordHealth } from './provider/usePasswordHealth';
 import { usePendingSaves } from './provider/usePendingSaves';
 import { useRevealActions } from './provider/useRevealActions';
+import { useTotpImport } from './provider/useTotpImport';
 import { useUndoBuffer } from './provider/useUndoBuffer';
+import { useVaultGate } from './provider/useVaultGate';
 import { useWifiActions } from './provider/useWifiActions';
 import { useBrowserChanges } from './provider/useBrowserChanges';
 
@@ -61,6 +74,25 @@ const LOCK_TIMEOUT_MS: Record<VaultSettings['lockTimeout'], number> = {
   '30s': 30_000,
   '60s': 60_000,
 };
+
+/** How long a prompt that failed may leave the app `inactive` before it counts as left. */
+const APP_STATE_SETTLE_MS = 1_000;
+
+/** Waits until an `inactive` app is either back or really gone. */
+function appStateSettled(): Promise<void> {
+  if (AppState.currentState !== 'inactive') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      subscription.remove();
+      resolve();
+    };
+    const timer = setTimeout(done, APP_STATE_SETTLE_MS);
+    const subscription = AppState.addEventListener('change', (next) => {
+      if (next !== 'inactive') done();
+    });
+  });
+}
 
 const LOAD_ERROR_TEXT =
   'Your vault couldn’t be read right now. Your entries are still stored on this device. Try again.';
@@ -87,7 +119,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   const entriesRef = useRef<SecretSummary[]>([]);
   const trashedEntriesRef = useRef<SecretSummary[]>([]);
   const settingsRef = useRef<VaultSettings>(defaultVaultSettings);
+  /** The phone has a screen lock or biometrics. */
+  const deviceAuthRef = useRef(false);
+  /** The vault can lock: device auth, or a vault password. */
   const supportsAuthRef = useRef(false);
+  /** Set by useVaultGate below; locking cancels a waiting password prompt. */
+  const cancelPasswordRequestRef = useRef<() => void>(() => undefined);
   const sessionLockedRef = useRef(false);
   const loadErrorRef = useRef<string | null>(null);
   /** When the vault was last unlocked with device auth (0 = never); reset on lock. */
@@ -101,6 +138,8 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   /** True while away on such a trip (decided when the app leaves). */
   const settingsExcursionRef = useRef(false);
   const autoPromptedRef = useRef(false);
+  /** Times the app was left or locked; an unlock in progress is dropped when it changes. */
+  const lockCountRef = useRef(0);
   const unlockVaultRef = useRef<() => Promise<void>>(async () => undefined);
   /** Set by useAutoBackup below; data-changing actions call markBackupDirty(). */
   const markBackupDirtyRef = useRef<() => void>(() => undefined);
@@ -168,6 +207,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     void discardImportPreview();
     void flushActivity();
     void clearClipboardOnLock();
+    cancelPasswordRequestRef.current();
     // No plaintext survives a lock: the deleted entry's values go with Undo.
     clearPendingUndo();
     autoPromptedRef.current = false;
@@ -176,6 +216,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     setLockVersion((value) => value + 1);
     // A locked vault leaves no shared Wi-Fi QR image behind.
     clearWifiQrImagesIfLoaded();
+    clearOpenedAttachmentsIfLoaded();
   }, [clearClipboardOnLock, clearPendingUndo, discardImportPreview, flushActivity, setSessionLocked]);
 
 
@@ -192,9 +233,42 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   }, []);
 
 
-  const authenticateForAccess = useCallback(
+  /**
+   * Runs a system prompt (biometrics, screen lock). The prompt itself moves AppState around, so
+   * locking waits until it ends; then a real exit during the prompt follows the normal rules.
+   */
+  const runSystemPrompt = useCallback(
+    async <T,>(prompt: () => Promise<T>, userWasPresent?: (result: T) => boolean): Promise<T> => {
+      authInProgressRef.current = true;
+      let present = false;
+      try {
+        const result = await prompt();
+        present = userWasPresent ? userWasPresent(result) : true;
+        return result;
+      } finally {
+        // iOS can report a cancelled Face ID while the app is still `inactive` behind its sheet.
+        if (!present) await appStateSettled();
+        authInProgressRef.current = false;
+        if (present || AppState.currentState === 'active') {
+          // The prompt itself moved AppState around; that is not a real exit.
+          leftActiveAtRef.current = null;
+        } else {
+          // The prompt ended because the user left (Home during the prompt):
+          // that's a real exit, so the normal lock rules apply.
+          leftActiveAtRef.current ??= Date.now();
+          if (LOCK_TIMEOUT_MS[settingsRef.current.lockTimeout] === 0) {
+            lockNow();
+          }
+        }
+      }
+    },
+    [lockNow],
+  );
+
+  /** The phone's own prompt: biometrics, or its PIN, pattern or password. */
+  const authenticateDevice = useCallback(
     async (promptMessage: string) => {
-      if (!supportsAuthRef.current) {
+      if (!deviceAuthRef.current) {
         setStatusMessage({
           tone: 'error',
           text: 'Device authentication is not available on this device. Set up a screen lock or biometrics to use this protection.',
@@ -202,16 +276,17 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
         return false;
       }
 
-      authInProgressRef.current = true;
-      let userWasPresent = false;
       try {
-        const result = await LocalAuthentication.authenticateAsync({
-          promptMessage,
-          cancelLabel: 'Cancel',
-          disableDeviceFallback: false,
-        });
-        // Success or an explicit Cancel tap mean the user was here the whole time.
-        userWasPresent = result.success || result.error === 'user_cancel';
+        const result = await runSystemPrompt(
+          () =>
+            LocalAuthentication.authenticateAsync({
+              promptMessage,
+              cancelLabel: 'Cancel',
+              disableDeviceFallback: false,
+            }),
+          // Success or an explicit Cancel tap mean the user was here the whole time.
+          (outcome) => outcome.success || outcome.error === 'user_cancel',
+        );
 
         if (result.success) {
           setStatusMessage(null);
@@ -238,22 +313,66 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           text: 'Authentication failed. Check your screen lock or biometric setup and try again.',
         });
         return false;
-      } finally {
-        authInProgressRef.current = false;
-        if (userWasPresent || AppState.currentState === 'active') {
-          // The prompt itself moved AppState around; that is not a real exit.
-          leftActiveAtRef.current = null;
-        } else {
-          // The prompt ended because the user left (Home during the prompt):
-          // that's a real exit, so the normal lock rules apply.
-          leftActiveAtRef.current ??= Date.now();
-          if (LOCK_TIMEOUT_MS[settingsRef.current.lockTimeout] === 0) {
-            lockNow();
-          }
-        }
       }
     },
-    [lockNow],
+    [runSystemPrompt],
+  );
+
+  /** Whether the vault can lock follows both the phone's lock and the vault password. */
+  const refreshSupportsAuth = useCallback((gate: Pick<VaultGateStatus, 'password'>) => {
+    const supports = deviceAuthRef.current || gate.password !== 'off';
+    supportsAuthRef.current = supports;
+    setSupportsRuntimeDeviceAuth(supports);
+  }, []);
+
+  // The optional vault password (docs/VAULT_PASSWORD.md).
+  const {
+    vaultGate,
+    passwordRequest,
+    gateRef,
+    loadGate,
+    authenticateBiometric,
+    requestPassword,
+    cancelPasswordRequest,
+    checkPassword,
+    answerPasswordRequest,
+    setVaultPassword: storeVaultPassword,
+    removeVaultPassword,
+    setVaultBiometrics,
+  } = useVaultGate({
+    sessionLockedRef,
+    deviceAuthRef,
+    setStatusMessage,
+    authenticateDevice,
+    runSystemPrompt,
+    onChange: refreshSupportsAuth,
+  });
+  cancelPasswordRequestRef.current = cancelPasswordRequest;
+
+  /**
+   * One check that the owner is here. With a vault password set, the phone's PIN never counts:
+   * biometrics bound to the enrolled fingerprints, else the password.
+   */
+  const authenticateForAccess = useCallback(
+    async (promptMessage: string) => {
+      const { password } = gateRef.current;
+      if (password === 'off') {
+        return authenticateDevice(promptMessage);
+      }
+      if (password === 'unreadable') {
+        setStatusMessage({
+          tone: 'error',
+          text: 'Your vault password couldn’t be read. Lock the vault and try again.',
+        });
+        return false;
+      }
+      if ((await authenticateBiometric(promptMessage)) === 'ok') {
+        setStatusMessage(null);
+        return true;
+      }
+      return requestPassword(promptMessage);
+    },
+    [authenticateBiometric, authenticateDevice, gateRef, requestPassword],
   );
 
   /** Auth when settings require it (reveal-style actions). */
@@ -292,6 +411,8 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   }, []);
 
 
+  const gatePasswordOn = useCallback(() => gateRef.current.password !== 'off', [gateRef]);
+
   /** What every domain hook gets from the core (all members are stable). */
   const core = useMemo<VaultCore>(
     () => ({
@@ -301,6 +422,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       loadErrorRef,
       sessionLockedRef,
       supportsAuthRef,
+      deviceAuthRef,
       settingsExcursionStartedAtRef,
       setEntries,
       setTrashedEntries,
@@ -311,6 +433,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       ensureAccess,
       ensureStrongAccess,
       ensureIndexLoaded,
+      gatePasswordOn,
     }),
     [
       applyPatchesToState,
@@ -318,6 +441,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       ensureAccess,
       ensureIndexLoaded,
       ensureStrongAccess,
+      gatePasswordOn,
       markBackupDirty,
       setEntries,
       setTrashedEntries,
@@ -350,6 +474,10 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     applyBrowserChanges,
     discardBrowserChanges,
   } = useBrowserChanges(core, autofillSync, { isLoading, sessionLocked });
+  const { addAttachment, openAttachment, removeAttachment, setRecoveryCodeUsed } =
+    useAttachments(core);
+  const { importTotpAccounts } = useTotpImport(core, autofillSync);
+  const { setHealthIgnored } = useHealthIgnored(core);
 
 
   /** Applies an index read: the entries, or the load error (never "empty" on failure). */
@@ -393,6 +521,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     applyUsageEvents,
     clearClipboardIfDue,
     flushActivity,
+    loadGate,
     lockNow,
     maybeAutoPrompt,
     readIndex,
@@ -411,6 +540,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       const {
         applyIndexLoad,
         applyUsageEvents,
+        loadGate,
         maybeAutoPrompt,
         readIndex,
         refreshAutofillStatus,
@@ -426,21 +556,22 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           LocalAuthentication.getEnrolledLevelAsync().catch(
             () => LocalAuthentication.SecurityLevel.NONE,
           ),
+          loadGate(),
         ]);
       if (cancelled) {
         return;
       }
 
-      const supportsAuth =
+      deviceAuthRef.current =
         hasAuthHardware &&
         enrolledLevel !== LocalAuthentication.SecurityLevel.NONE;
+      refreshSupportsAuth(gateRef.current);
+      const supportsAuth = supportsAuthRef.current;
 
       settingsRef.current = storedSettings;
-      supportsAuthRef.current = supportsAuth;
       setSettingsState(storedSettings);
       applyIndexLoad(indexLoad);
-      setSupportsRuntimeDeviceAuth(supportsAuth);
-      // Cold start is locked whenever real device auth is available.
+      // Cold start is locked whenever device auth or a vault password is available.
       setSessionLocked(supportsAuth);
       setIsLoading(false);
       if (indexLoad && (indexLoad.trashed?.length ?? 0) > 0) {
@@ -493,6 +624,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           refreshPendingSaves,
           syncNativePasskeys,
         } = latestRef.current;
+        if (nextState === 'background') lockCountRef.current += 1;
         if (nextState !== 'active') {
           if (authInProgressRef.current) {
             // The prompt itself can move AppState (Face ID → inactive, the PIN
@@ -584,21 +716,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   }, [settings.blockScreenshots]);
 
 
-  const unlockVault = useCallback(async () => {
-    if (!supportsAuthRef.current) {
-      setSessionLocked(false);
-      setStatusMessage({
-        tone: 'info',
-        text: 'Device authentication is not available on this device, so the vault lock is acting only as a privacy screen.',
-      });
-      return;
-    }
-
-    const didUnlock = await authenticateForAccess('Unlock Secret Vault');
-    if (!didUnlock) {
-      return;
-    }
-
+  const completeUnlock = useCallback(() => {
     setStatusMessage(null);
     unlockedByAuthAtRef.current = Date.now();
     setSessionLocked(false);
@@ -609,7 +727,58 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     ) {
       void syncNativePasskeys();
     }
-  }, [authenticateForAccess, lastPasskeySyncAtRef, setSessionLocked, syncNativePasskeys]);
+  }, [lastPasskeySyncAtRef, setSessionLocked, syncNativePasskeys]);
+
+  const unlockVault = useCallback(async () => {
+    // Never opens on a read error: try again, and stay locked while it fails.
+    if (gateRef.current.password === 'unreadable') {
+      await loadGate();
+      if ((gateRef.current.password as VaultGateStatus['password']) === 'unreadable') {
+        setStatusMessage({
+          tone: 'error',
+          text: 'Your vault password couldn’t be read right now, so the vault stays locked. Try again.',
+        });
+        return;
+      }
+    }
+    if (gateRef.current.password === 'on') {
+      // The lock screen has the password field; this is only the biometric way in.
+      if ((await authenticateBiometric('Unlock Secret Vault')) === 'ok') completeUnlock();
+      return;
+    }
+
+    if (!supportsAuthRef.current) {
+      setSessionLocked(false);
+      setStatusMessage({
+        tone: 'info',
+        text: 'Device authentication is not available on this device, so the vault lock is acting only as a privacy screen.',
+      });
+      return;
+    }
+
+    if (await authenticateDevice('Unlock Secret Vault')) completeUnlock();
+  }, [
+    authenticateBiometric,
+    authenticateDevice,
+    completeUnlock,
+    gateRef,
+    loadGate,
+    setSessionLocked,
+  ]);
+
+  const submitVaultPassword = useCallback(
+    async (password: string): Promise<VaultPasswordResult> => {
+      if (!sessionLockedRef.current) return answerPasswordRequest(password);
+      const lockedAt = lockCountRef.current;
+      const result = await checkPassword(password);
+      // Leaving the app while the key was being derived must not end in an open vault.
+      if (result.ok && lockedAt === lockCountRef.current && AppState.currentState !== 'background') {
+        completeUnlock();
+      }
+      return result;
+    },
+    [answerPasswordRequest, checkPassword, completeUnlock],
+  );
   unlockVaultRef.current = unlockVault;
 
 
@@ -673,6 +842,51 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     { syncNativePasskeys },
     pendingSavesApi,
   );
+  const { setCardAutofillEnabled } = useCardAutofill(core, { isLoading, settings, updateSettings });
+  const { setExpiryReminders } = useExpiryReminders(core, {
+    isLoading,
+    entries,
+    settings,
+    updateSettings,
+  });
+
+  /**
+   * The iOS AutoFill extension only knows the phone's own prompt, which would get around the
+   * vault password: autofill goes off with it (docs/VAULT_PASSWORD.md). False when it stayed on.
+   */
+  const dropIosAutofill = useCallback(async () => {
+    const conflict =
+      Platform.OS === 'ios' &&
+      gateRef.current.password !== 'off' &&
+      settingsRef.current.autofillEnabled;
+    return !conflict || !(await setAutofillEnabled(false));
+  }, [gateRef, setAutofillEnabled]);
+
+  const setVaultPassword = useCallback(
+    async (next: string, current?: string): Promise<VaultPasswordResult> => {
+      const result = await storeVaultPassword(next, current);
+      if (result.ok && !(await dropIosAutofill())) {
+        return {
+          ...result,
+          warning:
+            'Your vault password is set, but AutoFill couldn’t be turned off and still accepts your passcode. Turn it off in Settings.',
+        };
+      }
+      return result;
+    },
+    [dropIosAutofill, storeVaultPassword],
+  );
+  // The app may have been closed between storing the password and turning autofill off.
+  useEffect(() => {
+    if (!isLoading) void dropIosAutofill();
+  }, [dropIosAutofill, isLoading]);
+
+  const eraseVault = useEraseVault({
+    sessionLockedRef,
+    gateRef,
+    setStatusMessage,
+    authenticateDevice,
+  });
   const [pendingReviewRequest, setPendingReviewRequest] = useState(0);
   const requestPendingSaveReview = useCallback(
     () => setPendingReviewRequest((value) => value + 1),
@@ -752,6 +966,8 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       lockVersion,
       statusMessage,
       supportsRuntimeDeviceAuth,
+      vaultGate,
+      passwordRequest,
       settings,
       autofill,
       hasPendingUndo: undoLabel !== null,
@@ -771,6 +987,8 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       lockVersion,
       statusMessage,
       supportsRuntimeDeviceAuth,
+      vaultGate,
+      passwordRequest,
       settings,
       autofill,
       undoLabel,
@@ -791,6 +1009,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       markEntryReviewed,
       updateSettings,
       unlockVault,
+      submitVaultPassword,
+      cancelPasswordRequest,
+      setVaultPassword,
+      removeVaultPassword,
+      setVaultBiometrics,
+      eraseVault,
       lockNow,
       retryLoad,
       recoverVaultIndex,
@@ -819,6 +1043,14 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       loadDraftForEditing,
       togglePinned,
       analyzePasswordHealth,
+      setHealthIgnored,
+      addAttachment,
+      openAttachment,
+      removeAttachment,
+      setRecoveryCodeUsed,
+      importTotpAccounts,
+      setCardAutofillEnabled,
+      setExpiryReminders,
       mergeEntries,
       exportBackup,
       importBackup,
@@ -861,6 +1093,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       markEntryReviewed,
       updateSettings,
       unlockVault,
+      submitVaultPassword,
+      cancelPasswordRequest,
+      setVaultPassword,
+      removeVaultPassword,
+      setVaultBiometrics,
+      eraseVault,
       lockNow,
       retryLoad,
       recoverVaultIndex,
@@ -889,6 +1127,14 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       loadDraftForEditing,
       togglePinned,
       analyzePasswordHealth,
+      setHealthIgnored,
+      addAttachment,
+      openAttachment,
+      removeAttachment,
+      setRecoveryCodeUsed,
+      importTotpAccounts,
+      setCardAutofillEnabled,
+      setExpiryReminders,
       mergeEntries,
       exportBackup,
       importBackup,

@@ -13,7 +13,12 @@ import {
   SecretDraft,
   SecretSummary,
   StatusMessage,
+  TotpImportItem,
   TotpParams,
+  HealthIssue,
+  VaultGateStatus,
+  VaultPasswordRequest,
+  VaultPasswordResult,
   VaultSettings,
 } from '../types';
 
@@ -42,7 +47,12 @@ export type VaultState = {
   /** Increments every time the vault locks; screens drop revealed values when it changes. */
   lockVersion: number;
   statusMessage: StatusMessage | null;
+  /** The vault can lock: the phone has a screen lock or biometrics, or a vault password is set. */
   supportsRuntimeDeviceAuth: boolean;
+  /** The optional vault password and its biometrics switch. */
+  vaultGate: VaultGateStatus;
+  /** Set while an action waits for the vault password (VaultPasswordPrompt); null otherwise. */
+  passwordRequest: VaultPasswordRequest | null;
   settings: VaultSettings;
   autofill: AutofillStatus;
   hasPendingUndo: boolean;
@@ -87,6 +97,24 @@ export type VaultActions = {
    */
   updateSettings: (patch: Partial<VaultSettings>) => Promise<boolean>;
   unlockVault: () => Promise<void>;
+  /** Unlocks with the vault password. Also answers a pending `passwordRequest` while unlocked. */
+  submitVaultPassword: (password: string) => Promise<VaultPasswordResult>;
+  /** The user closed the password prompt: the waiting action is cancelled. */
+  cancelPasswordRequest: () => void;
+  /**
+   * Sets or changes the vault password. Changing needs `current`; setting the first one needs
+   * device auth when the phone has it. `ok: false` with `waitMs` 0 and a status message on failure.
+   */
+  setVaultPassword: (next: string, current?: string) => Promise<VaultPasswordResult>;
+  /** Removes the vault password (needs it); the phone's own lock protects the vault again. */
+  removeVaultPassword: (current: string) => Promise<VaultPasswordResult>;
+  /** Turning biometrics on needs the vault password first, then a biometric prompt. */
+  setVaultBiometrics: (enabled: boolean, password?: string) => Promise<VaultPasswordResult>;
+  /**
+   * iPhone lock screen, only while `vaultGate.eraseOffered`: after the phone's own prompt, deletes
+   * everything (not backup files) and restarts the app. False when nothing or not all was erased.
+   */
+  eraseVault: () => Promise<boolean>;
   /**
    * Locks the vault now (e.g. a "Lock" button): drops revealed values, the
    * undo buffer and import data, and flushes pending activity stamps.
@@ -171,6 +199,41 @@ export type VaultActions = {
    */
   analyzePasswordHealth: () => Promise<PasswordHealthReport | null>;
 
+  /** Dismisses (or restores) password-health warnings for one entry. Metadata only, no auth. */
+  setHealthIgnored: (id: string, issues: HealthIssue[]) => Promise<boolean>;
+
+  /** Auth-gated. Encrypts the picked file and attaches it. False on cancel/failure (status message). */
+  addAttachment: (
+    entryId: string,
+    file: { uri: string; name: string; mime?: string },
+  ) => Promise<boolean>;
+  /**
+   * Auth-gated. Decrypts an attachment to a temporary file for viewing or sharing and resolves
+   * its file:// URI. Temporary files are deleted on lock and on launch.
+   */
+  openAttachment: (entryId: string, attachmentId: string) => Promise<string | null>;
+  /** Auth-gated. Deletes an attachment for good (the UI confirms first). */
+  removeAttachment: (entryId: string, attachmentId: string) => Promise<boolean>;
+
+  /** Auth-gated. Marks one recovery code of a login as used, or unused again. */
+  setRecoveryCodeUsed: (entryId: string, index: number, used: boolean) => Promise<boolean>;
+
+  /**
+   * Always auth. Adds 2FA codes from a Google Authenticator export: to existing logins
+   * (`targetId`) or as new code-only logins. Null on cancel/failure.
+   */
+  importTotpAccounts: (
+    items: readonly TotpImportItem[],
+  ) => Promise<{ created: number; updated: number } | null>;
+
+  /**
+   * Always auth. Turning on copies cards into the native autofill store (needs autofill on);
+   * turning off removes them. Resolves the resulting state.
+   */
+  setCardAutofillEnabled: (enabled: boolean) => Promise<boolean>;
+  /** Turning on asks for the notification permission. Resolves the resulting state. */
+  setExpiryReminders: (enabled: boolean) => Promise<boolean>;
+
   /**
    * Always auth. Merges duplicate logins (see `findDuplicateGroups`) into `keepId`: other passwords go
    * to its history; sites, tags, apps and notes are combined; the others are deleted (no undo).
@@ -188,10 +251,20 @@ export type VaultActions = {
     password: string,
     options?: { kdf?: 'pbkdf2' | 'argon2id' },
   ) => Promise<string | null>;
-  /** Decrypts and merges a backup file. Null on wrong password/corrupt file (status message explains). */
-  importBackup: (fileUri: string, password: string) => Promise<BackupImportResult | null>;
-  /** Deletes the exported cache file after sharing. */
-  discardExportedBackup: (fileUri: string) => Promise<void>;
+  /**
+   * Decrypts and merges a backup file. Null on wrong password/corrupt file (status message explains).
+   * `otherPassword` is tried only when the first one is wrong.
+   */
+  importBackup: (
+    fileUri: string,
+    password: string,
+    otherPassword?: string,
+  ) => Promise<BackupImportResult | null>;
+  /**
+   * Deletes an exported (or picked) file from the cache. `afterSharing` waits 10 minutes: the
+   * share sheet closes as soon as an app is chosen, often before that app has read the file.
+   */
+  discardExportedBackup: (fileUri: string, options?: { afterSharing?: boolean }) => Promise<void>;
 
   /**
    * Automatic backups (see AGENTS.md "Automatic backups"). Setup order, also for

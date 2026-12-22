@@ -32,11 +32,13 @@ export async function setUiFlag(name: UiFlag, value: boolean): Promise<void> {
 /**
  * `backupPasswordCheckedAt`: when the backup password was set or last confirmed.
  * `backupReminderSnoozedUntil`: "Remind me later" on the password reminder.
+ * `dueBannerDismissedAt`: the "expires soon" banner was closed; only later reminders show it again.
  */
 export type UiNumber =
   | 'backupNudgeSnoozedUntil'
   | 'backupPasswordCheckedAt'
-  | 'backupReminderSnoozedUntil';
+  | 'backupReminderSnoozedUntil'
+  | 'dueBannerDismissedAt';
 
 /** Epoch-ms preference (0 when unset). */
 export async function getUiNumber(name: UiNumber): Promise<number> {

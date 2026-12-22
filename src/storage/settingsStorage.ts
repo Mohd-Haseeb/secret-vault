@@ -12,6 +12,8 @@ export const defaultVaultSettings: VaultSettings = {
   autofillCopyTotp: true,
   autofillOfferSave: true,
   autoBackupEnabled: false,
+  autofillCards: false,
+  expiryReminders: false,
 };
 
 /**
@@ -30,6 +32,8 @@ const BOOLEAN_KEYS = [
   'autofillCopyTotp',
   'autofillOfferSave',
   'autoBackupEnabled',
+  'autofillCards',
+  'expiryReminders',
 ] as const;
 
 /**

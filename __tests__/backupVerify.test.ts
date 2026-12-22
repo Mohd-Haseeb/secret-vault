@@ -93,6 +93,18 @@ describe('verifyBackupText', () => {
     });
   });
 
+  it('says an empty or cut-off file is one', async () => {
+    const text = await encryptBackup('{"entries":[]}', 'password-one-1', ITER);
+    expect(await verifyBackupText('', 'password-one-1')).toEqual({ ok: false, reason: 'empty-file' });
+    expect(await verifyBackupText(text.slice(0, -30), 'password-one-1')).toEqual({ ok: false, reason: 'incomplete-file' });
+  });
+
+  it('counts damaged entries', async () => {
+    const payload = { entries: [entry('a'), { ...entry('b'), secret: null }] };
+    const text = await encryptBackup(JSON.stringify(payload), 'password-one-1', ITER);
+    expect(await verifyBackupText(text, 'password-one-1')).toEqual({ ok: false, reason: 'damaged', damagedEntries: 1 });
+  });
+
   it('reports a decryptable file with unusable contents', async () => {
     const text = await encryptBackup('{"nope":1}', 'password-one-1', ITER);
     expect(await verifyBackupText(text, 'password-one-1')).toEqual({ ok: false, reason: 'damaged' });

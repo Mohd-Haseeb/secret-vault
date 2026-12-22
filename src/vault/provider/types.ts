@@ -14,7 +14,10 @@ export type VaultCore = {
   settingsRef: MutableRefObject<VaultSettings>;
   loadErrorRef: MutableRefObject<string | null>;
   sessionLockedRef: MutableRefObject<boolean>;
+  /** The vault can lock: device auth exists or a vault password is set. */
   supportsAuthRef: MutableRefObject<boolean>;
+  /** The phone itself has a screen lock or biometrics (native autofill needs that). */
+  deviceAuthRef: MutableRefObject<boolean>;
   /** When the app last opened a system screen itself (0 = never / consumed). */
   settingsExcursionStartedAtRef: MutableRefObject<number>;
   setEntries: (updater: (current: SecretSummary[]) => SecretSummary[]) => void;
@@ -27,6 +30,8 @@ export type VaultCore = {
   ensureAccess: (promptMessage: string) => Promise<boolean>;
   /** Auth whenever the device supports it, regardless of settings. */
   ensureStrongAccess: (promptMessage: string) => Promise<boolean>;
+  /** A vault password is set (or its record couldn't be read, which counts as set). */
+  gatePasswordOn: () => boolean;
   /** Refuses (with a status message) while the index couldn't be read. */
   ensureIndexLoaded: () => boolean;
 };

@@ -60,6 +60,11 @@ class VaultAutofillService : AutofillService() {
       if (parsed.webDomain == null && parsed.packageName == applicationContext.packageName) {
         return@build null
       }
+      val loginForm = parsed.passwordId != null || parsed.otpId != null
+      // Only when the user copied cards here ("Fill payment cards").
+      val card = parsed.card?.takeIf { it.fields.isNotEmpty() }
+      val cards = if (card != null) store.listCards() else emptyList()
+      if (!loginForm && cards.isEmpty()) return@build null
 
       val requester = requesterLabel(parsed)
       // Signer lookups (PackageManager) are per package, so do one per request, and only once a
@@ -70,16 +75,16 @@ class VaultAutofillService : AutofillService() {
         certLookup = c
         c.second
       }
-      val allMatches = store.listMeta().filter {
+      val allMatches = if (!loginForm) emptyList() else store.listMeta().filter {
         CredentialMatcher.matches(it, parsed.webDomain, parsed.packageName) &&
           appVerdict(it, parsed, acceptableCerts) != CredentialMatcher.AppVerdict.Rejected
       }
       if (signal.isCanceled) return
 
-      val otpMode = parsed.passwordId == null
+      val otpMode = loginForm && parsed.passwordId == null
       // Code-only logins have no password to fill; they only answer 2FA fields.
       val matches = if (otpMode) allMatches.filter { it.hasTotp } else allMatches.filter { it.hasPassword }
-      if (otpMode && matches.isEmpty()) return@build null
+      if (otpMode && matches.isEmpty() && cards.isEmpty()) return@build null
 
       val inline = if (Build.VERSION.SDK_INT >= 30) request.inlineSuggestionsRequest else null
       val ids = if (otpMode) listOfNotNull(parsed.otpId) else listOfNotNull(parsed.usernameId, parsed.passwordId)
@@ -96,7 +101,9 @@ class VaultAutofillService : AutofillService() {
           ),
         )
       }
-      if (!otpMode) {
+      var datasets = matches.size
+      if (loginForm && !otpMode) {
+        datasets += 1
         val searchTitle = "Search Secret Vault…"
         response.addDataset(
           authDataset(
@@ -117,6 +124,9 @@ class VaultAutofillService : AutofillService() {
           )
         }
       }
+      if (card != null && cards.isNotEmpty()) {
+        addCardDatasets(response, card, cards, parsed.packageName, inline, datasets, maxInline)
+      }
       if (signal.isCanceled) return
       response.build()
     } catch (_: Exception) {
@@ -124,6 +134,52 @@ class VaultAutofillService : AutofillService() {
     } }
     // Outside the try: a throw from onSuccess must not lead to a second onSuccess call.
     callback.onSuccess(built)
+  }
+
+  /** One suggestion per card: label and last four digits. Cards aren't tied to a site. */
+  private fun addCardDatasets(
+    response: FillResponse.Builder,
+    card: ParsedCard,
+    cards: List<CardMeta>,
+    packageName: String?,
+    inline: InlineSuggestionsRequest?,
+    firstSlot: Int,
+    maxInline: Int,
+  ) {
+    val requester = cardRequester(card, packageName)
+    val now = java.util.Calendar.getInstance()
+    val year = now.get(java.util.Calendar.YEAR)
+    val month = now.get(java.util.Calendar.MONTH) + 1
+    var slot = firstSlot
+    cards.sortedBy { it.label.lowercase() }.forEach { meta ->
+      val fields = card.fields.filter { CardTargets.canFill(it, meta) }
+      if (fields.isEmpty()) return@forEach
+      val subtitle = CardFormat.describe(meta.last4, meta.expiry, year, month)
+      val intent = Intent(this, AutofillAuthActivity::class.java).apply {
+        putExtra(AutofillAuthActivity.EXTRA_CARD_ID, meta.id)
+        putParcelableArrayListExtra(
+          AutofillAuthActivity.EXTRA_CARD_FIELDS, ArrayList(fields.map { CardTargets.toBundle(it) }),
+        )
+        putExtra(AutofillAuthActivity.EXTRA_CARD_INSECURE, card.insecure)
+        putExtra(AutofillAuthActivity.EXTRA_REQUESTER, requester)
+      }
+      response.addDataset(
+        dataset(
+          meta.label, subtitle, fields.map { it.id }, intent,
+          inlineFor(inline, slot, maxInline, meta.label, subtitle),
+        ),
+      )
+      slot += 1
+    }
+  }
+
+  /** Who gets the card: the number's frame (and the page it sits in), else the app. */
+  private fun cardRequester(card: ParsedCard, pkg: String?): String {
+    val domain = card.webDomain ?: return pkg?.let { appLabel(it) } ?: "this app"
+    val host = CredentialMatcher.normalizeHost(domain)
+    val page = card.pageDomain?.let { CredentialMatcher.normalizeHost(it) }
+    val site = if (page == null || page == host) host else "$host (on $page)"
+    return if (pkg == null || pkg in StructureParser.KNOWN_BROWSERS) site else "$site in ${appLabel(pkg)}"
   }
 
   /**
@@ -217,14 +273,6 @@ class VaultAutofillService : AutofillService() {
     otpMode: Boolean,
     inlinePresentation: InlinePresentation?,
   ): Dataset {
-    val views = RemoteViews(packageName, R.layout.vault_autofill_item)
-    views.setImageViewResource(R.id.vault_autofill_icon, VaultBrandIcon.resId(this))
-    views.setTextViewText(R.id.vault_autofill_title, title)
-    if (subtitle != null) {
-      views.setTextViewText(R.id.vault_autofill_subtitle, subtitle)
-    } else {
-      views.setViewVisibility(R.id.vault_autofill_subtitle, android.view.View.GONE)
-    }
     val intent = Intent(this, AutofillAuthActivity::class.java).apply {
       putExtra(AutofillAuthActivity.EXTRA_CREDENTIAL_ID, credentialId)
       putExtra(AutofillAuthActivity.EXTRA_USERNAME_ID, parsed.usernameId)
@@ -234,6 +282,26 @@ class VaultAutofillService : AutofillService() {
       putExtra(AutofillAuthActivity.EXTRA_REQUESTER, requester)
       putExtra(AutofillAuthActivity.EXTRA_WEB_DOMAIN, parsed.webDomain)
       putExtra(AutofillAuthActivity.EXTRA_PACKAGE, parsed.packageName)
+    }
+    return dataset(title, subtitle, ids, intent, inlinePresentation)
+  }
+
+  /** A suggestion that only opens the auth activity: it holds no value itself. */
+  @Suppress("DEPRECATION")
+  private fun dataset(
+    title: String,
+    subtitle: String?,
+    ids: List<AutofillId>,
+    intent: Intent,
+    inlinePresentation: InlinePresentation?,
+  ): Dataset {
+    val views = RemoteViews(packageName, R.layout.vault_autofill_item)
+    views.setImageViewResource(R.id.vault_autofill_icon, VaultBrandIcon.resId(this))
+    views.setTextViewText(R.id.vault_autofill_title, title)
+    if (subtitle != null) {
+      views.setTextViewText(R.id.vault_autofill_subtitle, subtitle)
+    } else {
+      views.setViewVisibility(R.id.vault_autofill_subtitle, android.view.View.GONE)
     }
     val flags = PendingIntent.FLAG_CANCEL_CURRENT or
       (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)

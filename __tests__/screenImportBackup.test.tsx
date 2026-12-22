@@ -6,6 +6,7 @@ import { makeEntry, vaultMock } from './support/vaultMock';
 import { quietActWarnings } from './support/quietAct';
 
 jest.mock('../src/vault/VaultProvider', () => require('./support/vaultMock').vaultProviderMock);
+jest.mock('expo-sharing', () => ({ isAvailableAsync: jest.fn(async () => true), shareAsync: jest.fn(async () => undefined) }));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn(async () => ({ canceled: true, assets: null })) }));
 
 quietActWarnings();
@@ -164,10 +165,99 @@ describe('BackupScreen', () => {
     await act(async () => {
       fireEvent.press(screen.getByLabelText('Export encrypted backup', { exact: false }));
     });
-    expect(vaultMock.actions.discardExportedBackup).toHaveBeenCalledWith('file:///cache/b.svbackup');
+    // Kept for a while: the app that was picked may still be reading the file.
+    expect(vaultMock.actions.discardExportedBackup.mock.calls).toEqual([
+      ['file:///cache/b.svbackup', { afterSharing: true }],
+    ]);
     // The form closes after a successful export; reopening shows empty fields.
     fireEvent.press(screen.getByText('Export a backup file'));
     expect(screen.getByLabelText('Backup password').props.value).toBe('');
+  });
+
+  describe('with a save dialog (Android)', () => {
+    const autofill = require('../modules/vault-autofill');
+    const uri = 'file:///cache/exports/1/secret-vault-2026-12-22.svbackup';
+    let saveCopy: jest.SpyInstance;
+    beforeEach(() => {
+      jest.spyOn(autofill, 'canSaveCopy').mockReturnValue(true);
+      saveCopy = jest.spyOn(autofill, 'saveCopy');
+      require('expo-sharing').shareAsync.mockClear();
+      vaultMock.reset({ entries: [makeEntry({ id: 'a' })] });
+      vaultMock.actions.exportBackup.mockResolvedValue(uri);
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    const fillForm = async () => {
+      renderScreen(BackupScreen);
+      fireEvent.press(await screen.findByText('Export a backup file'));
+      fireEvent.changeText(await screen.findByLabelText('Backup password'), 'a-long-passphrase-1');
+      fireEvent.changeText(screen.getByLabelText('Confirm password'), 'a-long-passphrase-1');
+    };
+    const press = (text: string) =>
+      act(async () => {
+        fireEvent.press(screen.getByText(text));
+      });
+    const messages = () => vaultMock.actions.showStatusMessage.mock.calls.map(([m]: any) => m.tone);
+
+    it('saves the file where the user picks, without the share sheet', async () => {
+      saveCopy.mockResolvedValue('saved');
+      await fillForm();
+      await press('Save to phone');
+      expect(saveCopy).toHaveBeenCalledWith(uri, 'secret-vault-2026-12-22.svbackup', 'application/octet-stream');
+      expect(vaultMock.actions.noteLeavingApp).toHaveBeenCalled();
+      expect(require('expo-sharing').shareAsync).not.toHaveBeenCalled();
+      expect(vaultMock.actions.discardExportedBackup.mock.calls).toEqual([[uri]]);
+      expect(messages()).toEqual(['success']);
+      expect(screen.queryByText('Save to phone')).toBeNull();
+    });
+
+    it.each([
+      ['cancelled', 'info'],
+      ['failed', 'error'],
+    ])('a save that was %s keeps the form and never says it was saved', async (result, tone) => {
+      saveCopy.mockResolvedValue(result);
+      await fillForm();
+      await press('Save to phone');
+      expect(messages()).toEqual([tone]);
+      expect(vaultMock.actions.discardExportedBackup.mock.calls).toEqual([[uri]]);
+      expect(screen.getByLabelText('Backup password').props.value).toBe('a-long-passphrase-1');
+      expect(screen.queryByText('Emergency sheet')).toBeNull();
+    });
+
+    it('can still send it to another app', async () => {
+      await fillForm();
+      await press('Send to another app');
+      expect(saveCopy).not.toHaveBeenCalled();
+      expect(require('expo-sharing').shareAsync).toHaveBeenCalledWith(uri, expect.anything());
+      expect(vaultMock.actions.discardExportedBackup.mock.calls).toEqual([[uri, { afterSharing: true }]]);
+    });
+
+    it('says when sharing failed, and removes the file', async () => {
+      require('expo-sharing').shareAsync.mockRejectedValueOnce(new Error('no app'));
+      await fillForm();
+      await press('Send to another app');
+      expect(messages()).toEqual(['error']);
+      expect(vaultMock.actions.discardExportedBackup.mock.calls).toEqual([[uri, undefined]]);
+      expect(screen.getByLabelText('Backup password').props.value).toBe('a-long-passphrase-1');
+    });
+  });
+
+  it('checking a cut-off file says the password isn’t the problem', async () => {
+    const picker = require('expo-document-picker');
+    picker.getDocumentAsync.mockResolvedValueOnce({ canceled: false, assets: [{ uri: 'file:///cache/x.svbackup', name: 'x.svbackup' }] });
+    vaultMock.reset();
+    vaultMock.actions.verifyBackupFile.mockResolvedValue({ ok: false, reason: 'incomplete-file' });
+    renderScreen(BackupScreen);
+    const choose = await screen.findByText('Choose backup file');
+    await act(async () => {
+      fireEvent.press(choose);
+    });
+    fireEvent.changeText(await screen.findByLabelText('Password for the backup file'), 'my-backup-password');
+    await act(async () => {
+      fireEvent.press(screen.getByText('Check file without restoring'));
+    });
+    expect(screen.getByText('Part of this file is missing, so it never finished copying')).toBeTruthy();
+    expect(screen.getByText(/Your password isn’t the problem/)).toBeTruthy();
   });
 
   it('keeps the restore password after a successful check', async () => {

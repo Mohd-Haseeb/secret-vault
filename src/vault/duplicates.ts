@@ -286,6 +286,8 @@ export function mergeLogins(keep: LoginBundle, others: readonly LoginBundle[], n
     codeOnly: stillCodeOnly || undefined,
     passwordChangedAt: adoptedPassword ? (passwordChangedAt ?? now) : passwordChangedAt,
     historyCount: history.length,
+    // Dismissed health warnings were about the password the kept entry had.
+    healthIgnored: adoptedPassword ? undefined : k.healthIgnored,
   };
   return {
     summary,

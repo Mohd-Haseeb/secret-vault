@@ -278,6 +278,8 @@ export function mergeUpdate(
     if (secret) nextHistory = [{ value: secret, replacedAt: now }, ...history].slice(0, MAX_HISTORY);
     nextSecret = s.password;
     next.passwordChangedAt = change.at;
+    // Dismissed health warnings were about the old password.
+    next.healthIgnored = undefined;
     // A code-only login gains a password.
     next.codeOnly = s.password ? undefined : summary.codeOnly;
   }

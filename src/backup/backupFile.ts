@@ -1,10 +1,17 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { clearOldExports, exportsDir } from '../storage/attachmentCleanup';
 
-/** Writes the backup text to the cache directory and returns its file:// URI. */
+/**
+ * Writes the backup text to the cache directory and returns its file:// URI. Each file gets its
+ * own folder: two made on one day have the same name, and an app may still be reading the first.
+ */
 export async function writeBackupFile(name: string, text: string): Promise<string> {
-  const dir = FileSystem.cacheDirectory;
+  const dir = exportsDir();
   if (!dir) throw new Error('No cache directory available');
-  const uri = `${dir}${name}`;
+  await clearOldExports();
+  const folder = `${dir}${Date.now()}/`;
+  await FileSystem.makeDirectoryAsync(folder, { intermediates: true });
+  const uri = `${folder}${name}`;
   await FileSystem.writeAsStringAsync(uri, text);
   return uri;
 }
@@ -26,9 +33,13 @@ export async function readBackupFile(uri: string): Promise<string> {
   return FileSystem.readAsStringAsync(uri);
 }
 
+/** Deletes an exported backup with its folder, or the picker's copy of a file. */
 export async function deleteBackupFile(uri: string): Promise<void> {
   try {
-    await FileSystem.deleteAsync(uri, { idempotent: true });
+    const dir = exportsDir();
+    const folder = uri.slice(0, uri.lastIndexOf('/') + 1);
+    const ownFolder = !!dir && folder.startsWith(dir) && folder.length > dir.length;
+    await FileSystem.deleteAsync(ownFolder ? folder : uri, { idempotent: true });
   } catch (error) {
     console.warn('Failed to delete exported backup', error);
   }

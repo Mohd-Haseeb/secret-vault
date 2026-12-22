@@ -6,6 +6,7 @@ import { Platform, ScrollView, Share, StyleSheet } from 'react-native';
 import AutofillExclusionsSection from '../components/settings/AutofillExclusionsSection';
 import AutofillSettings from '../components/settings/AutofillSettings';
 import OptionPickerRow, { PickerOption } from '../components/settings/OptionPickerRow';
+import ReminderSettings from '../components/settings/ReminderSettings';
 import { haptics, ListRow, Section, useConfirm } from '../components/ui';
 import { buildDiagnosticReport, clearDiagnostics, diagnosticContext, getDiagnostics } from '../diagnostics';
 import { RootStackParamList } from '../navigation/types';
@@ -45,13 +46,15 @@ const appVersion = Constants.expoConfig?.version ?? null;
 
 const SettingsScreen: React.FC<Props> = ({ navigation }) => {
   const { colors } = useTheme();
-  const { preference, setPreference } = useAppearance();
+  const { preference, setPreference, wallpaperAvailable, wallpaperColors, setWallpaperColors } =
+    useAppearance();
   const { updateSettings, refreshAutofillStatus, lockNow } = useVaultActions();
   const confirm = useConfirm();
   const settings = useVaultState((s) => s.settings);
   const autoBackup = useVaultState((s) => s.autoBackup);
   const trashedCount = useVaultState((s) => (s.trashedEntries ?? []).length);
   const supportsRuntimeDeviceAuth = useVaultState((s) => s.supportsRuntimeDeviceAuth);
+  const vaultGate = useVaultState((s) => s.vaultGate);
   const [errorCount, setErrorCount] = useState<number | null>(null);
 
   const refreshErrorCount = useCallback(() => {
@@ -126,6 +129,18 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
             }}
           />
         ) : null}
+        <ListRow
+          icon="key-outline"
+          title="Vault password"
+          value={vaultGate.password === 'off' ? 'Off' : 'On'}
+          subtitle={
+            vaultGate.password === 'off'
+              ? 'Right now, anyone who knows your phone’s PIN can open the vault.'
+              : 'Your phone’s PIN can’t open the vault.'
+          }
+          subtitleLines={2}
+          onPress={() => navigation.navigate('VaultPassword')}
+        />
         <OptionPickerRow
           icon="timer-outline"
           title="Lock after"
@@ -140,7 +155,9 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           title="Require authentication to reveal"
           subtitle={
             supportsRuntimeDeviceAuth
-              ? 'Ask for your fingerprint, face or screen lock before showing, copying, editing or deleting a secret.'
+              ? vaultGate.password === 'off'
+                ? 'Ask for your fingerprint, face or screen lock before showing, copying, editing or deleting a secret.'
+                : 'Ask for your fingerprint, face or vault password before showing, copying, editing or deleting a secret.'
               : 'Set up a screen lock or biometrics on this device to use this.'
           }
           subtitleLines={3}
@@ -157,6 +174,8 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
         />
       </Section>
 
+      <ReminderSettings />
+
       <Section title="Appearance" footer="System follows your phone’s light or dark setting.">
         <OptionPickerRow
           icon="contrast-outline"
@@ -166,6 +185,15 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           value={preference}
           onChange={setPreference}
         />
+        {wallpaperAvailable ? (
+          <ListRow
+            icon="color-palette-outline"
+            title="Use wallpaper colours"
+            subtitle="Colours that match your wallpaper. Turn off for Secret Vault’s own."
+            switchValue={wallpaperColors}
+            onSwitchChange={setWallpaperColors}
+          />
+        ) : null}
       </Section>
 
       <Section
@@ -198,9 +226,21 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           onPress={() => navigation.navigate('Backup')}
         />
         <ListRow
+          icon="phone-portrait-outline"
+          title="Move to a new phone"
+          subtitle="Send your vault to another phone, or receive it"
+          onPress={() => navigation.navigate('MovePhone')}
+        />
+        <ListRow
+          icon="document-text-outline"
+          title="Emergency sheet"
+          subtitle="A printable page on how to get your vault back"
+          onPress={() => navigation.navigate('EmergencySheet')}
+        />
+        <ListRow
           icon="download-outline"
           title="Import from another app"
-          subtitle="Chrome, Apple, Bitwarden, 1Password and more"
+          subtitle="Chrome, Bitwarden, 1Password, Google Authenticator and more"
           onPress={() => navigation.navigate('Import')}
         />
         <ListRow

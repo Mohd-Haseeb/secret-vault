@@ -22,8 +22,22 @@ export type RootStackParamList = {
       }
     | undefined;
   Settings: undefined;
-  /** Scan an otpauth:// QR code; hands the URI back as SecretEditor's `scannedTotp` param (merge). */
-  TotpScan: undefined;
+  /** Set, change or remove the vault password, and its biometrics switch. */
+  VaultPassword: undefined;
+  /** Guided move to a new phone. `role` skips the "which phone is this?" step. */
+  MovePhone: { role?: 'old' | 'new' } | undefined;
+  /** Printable recovery sheet (no secrets on it). */
+  EmergencySheet: undefined;
+  /**
+   * Scan an otpauth:// QR code; hands the URI back as SecretEditor's `scannedTotp` param (merge).
+   * `mode: 'import'` scans Google Authenticator export codes and goes on to TotpImport instead.
+   */
+  TotpScan: { mode?: 'import' } | undefined;
+  /**
+   * Review accounts from a Google Authenticator export. The parsed accounts (secrets) are held in
+   * src/vault/totpImportSession.ts, never in route params.
+   */
+  TotpImport: undefined;
   PasswordGenerator: undefined;
   PasswordHealth: undefined;
   /** Duplicate logins to review and merge. */

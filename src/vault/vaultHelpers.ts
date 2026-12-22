@@ -62,7 +62,13 @@ export function createEmptyDraft(kind: EntryKind): SecretDraft {
     fields: template.fields.map((spec) => ({
       key: spec.key,
       label: spec.label,
-      value: kind === 'wifi' && spec.key === 'security' ? 'WPA' : '',
+      // The option pickers show a choice from the start, so the draft holds it.
+      value:
+        kind === 'wifi' && spec.key === 'security'
+          ? 'WPA'
+          : kind === 'identity' && spec.key === 'docType'
+            ? 'passport'
+            : '',
     })),
     secretFields: template.secretFields.map((spec) => ({
       key: spec.key,
@@ -340,6 +346,7 @@ export function getClipboardTimeoutLabel(
 const UNSEARCHABLE_FIELD_KEYS = new Set([
   'security',
   'expiry',
+  'issued',
   'passkeyId',
   'userHandle',
   'credentialId',
@@ -372,6 +379,20 @@ export function toSecretSummary(entry: PersistedSecretEntry): SecretSummary {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const { secret, secretFields, totp, history, ...summary } = entry;
   return summary;
+}
+
+/**
+ * `summary` with the files `list` shows for that entry now. A save works from an earlier snapshot,
+ * and storage keeps its own list (saveSecretEntries), so a file added meanwhile must stay visible.
+ */
+export function withListedAttachments(
+  summary: SecretSummary,
+  list: readonly SecretSummary[],
+): SecretSummary {
+  const listed = list.find((item) => item.id === summary.id);
+  return listed && listed.attachments !== summary.attachments
+    ? { ...summary, attachments: listed.attachments }
+    : summary;
 }
 
 /** Escapes a value for the WIFI: QR payload. */

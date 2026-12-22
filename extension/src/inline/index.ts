@@ -1,9 +1,9 @@
 /**
  * In-page suggestions (content script). Registered only while the user has turned them on in
- * Settings and granted Chrome's site access; runs on secure pages only.
+ * Settings and granted the browser's site access; runs on secure pages only.
  *
  * - When a sign-in field gets focus, asks the worker which logins are saved for THIS frame's
- *   site (the worker decides from Chrome's record of the sender, not from anything the page
+ *   site (the worker decides from the browser's record of the sender, not from anything the page
  *   says) and shows their names and usernames in a small menu under the field.
  * - The menu lives in a closed shadow root: the page's scripts can't read or style it.
  *   Only real (isTrusted) clicks and key presses act on it.
@@ -128,9 +128,14 @@ function open(target: HTMLInputElement, content: (menu: HTMLElement) => void) {
   field = target;
   host = document.createElement('div');
   shadow = host.attachShadow({ mode: 'closed' });
-  const sheet = new CSSStyleSheet();
-  sheet.replaceSync(CSS);
-  shadow.adoptedStyleSheets = [sheet];
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(CSS);
+    shadow.adoptedStyleSheets = [sheet];
+  } catch {
+    // Firefox can refuse a sheet built by a content script.
+    shadow.append(el('style', '', CSS));
+  }
   const menu = el('div', 'menu');
   menu.setAttribute('role', 'listbox');
   // Keep focus in the page's field while the menu is clicked.

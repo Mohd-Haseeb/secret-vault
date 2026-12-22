@@ -198,7 +198,7 @@ const AutoBackupSection: React.FC<Props> = ({ formOpen, onFormOpenChange, startW
   };
 
   const footer = manage
-    ? 'Backups are saved a minute after you make changes and when you leave the app. The newest 5 are kept. Restore any of them under Restore with your backup password.'
+    ? 'Backups are saved a minute after you make changes and when you leave the app. The newest 5 are kept, plus one up to a month older. Restore any of them under Restore with your backup password.'
     : 'Backs up your vault to a folder you choose, with no fingerprint prompt each time, so a lost or reset phone doesn’t lose your secrets. Secret Vault itself never uses the internet; if you pick a cloud-synced folder, that app does the syncing.';
 
   return (

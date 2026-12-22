@@ -6,11 +6,13 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:firefox": "node build.mjs --firefox",
     "watch": "node build.mjs --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "test": "vitest run",
-    "check": "npm run typecheck && npm test && npm run build",
-    "zip": "node build.mjs && cd dist && zip -qr ../secret-vault-extension.zip ."
+    "check": "npm run typecheck && npm test && npm run build && npm run build:firefox",
+    "zip": "node build.mjs && cd dist && zip -qr ../secret-vault-extension.zip .",
+    "zip:firefox": "node build.mjs --firefox && cd dist-firefox && zip -qr ../secret-vault-extension-firefox.zip ."
   },
   "engines": {
     "node": ">=22"

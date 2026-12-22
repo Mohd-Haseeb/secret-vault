@@ -1,4 +1,4 @@
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, configure, render, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
 import React from 'react';
@@ -13,6 +13,9 @@ import {
 import { SecretDraft } from '../src/types';
 import { createEmptyDraft } from '../src/vault/vaultHelpers';
 import { useVault, VaultProvider } from '../src/vault/VaultProvider';
+
+// Suites run in parallel; the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 5000 });
 
 const mockStore = new Map<string, string>();
 const mockFiles = new Map<string, string>();
@@ -309,7 +312,7 @@ describe('Trash, Batch actions, Clipboard wipe on lock, and Passkey replacement'
 
       await act(async () => {
         const res = await vault.importBackup(uri!, 'a long enough password');
-        expect(res).toEqual({ imported: 1, skippedExisting: 0, renamed: 0 });
+        expect(res).toEqual({ imported: 1, skippedExisting: 0, renamed: 0, filesFailed: 0, filesOverLimit: 0 });
       });
       expect(vault.entries.map((e) => e.id)).toEqual([entryId]);
       expect(vault.entries[0].deletedAt).toBeUndefined();

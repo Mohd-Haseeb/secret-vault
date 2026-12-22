@@ -303,7 +303,14 @@ const OnboardingScreen: React.FC<Props> = ({ navigation }) => {
       content = <ScreenLockStep next={next} />;
       break;
     case 'import':
-      content = <ImportStep next={next} onStartFresh={next} navigate={() => navigation.navigate('Import')} />;
+      content = (
+        <ImportStep
+          next={next}
+          onStartFresh={next}
+          navigate={() => navigation.navigate('Import')}
+          onMove={() => navigation.navigate('MovePhone', { role: 'new' })}
+        />
+      );
       break;
     case 'backup':
       content = (
@@ -428,11 +435,12 @@ const ScreenLockStep: React.FC<{ next: () => void }> = ({ next }) => {
   );
 };
 
-const ImportStep: React.FC<{ next: () => void; onStartFresh: () => void; navigate: () => void }> = ({
-  next,
-  onStartFresh,
-  navigate,
-}) => {
+const ImportStep: React.FC<{
+  next: () => void;
+  onStartFresh: () => void;
+  navigate: () => void;
+  onMove: () => void;
+}> = ({ next, onStartFresh, navigate, onMove }) => {
   const count = useVaultState((s) => s.entries.length);
   const imported = count > 0;
   return (
@@ -443,6 +451,13 @@ const ImportStep: React.FC<{ next: () => void; onStartFresh: () => void; navigat
         ) : (
           <>
             <Button title="Import from another app" icon="download-outline" onPress={navigate} size="lg" fullWidth />
+            <Button
+              title="I’m moving from another phone"
+              icon="phone-portrait-outline"
+              variant="secondary"
+              onPress={onMove}
+              fullWidth
+            />
             <Button title="Start fresh" variant="tertiary" onPress={onStartFresh} fullWidth />
           </>
         )

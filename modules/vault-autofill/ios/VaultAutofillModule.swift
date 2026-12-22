@@ -6,6 +6,7 @@ import Foundation
 import NetworkExtension
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 // iOS side of the vault-autofill module. Mirrors the Android module's JS API.
 //
@@ -39,6 +40,10 @@ private let identitiesStaleKey = "SecretVaultAutofillIdentitiesStale"
 private let autoBackupBookmarkKey = "SecretVaultAutoBackupBookmark"
 private let autoBackupLabelKey = "SecretVaultAutoBackupLabel"
 private let backupBookmarkUri = "ios-bookmark://auto-backup"
+
+// Expiry reminders: one fixed, value-free text. Only the trigger times differ.
+private let reminderText = "Something in your vault expires soon. Open Secret Vault to see what."
+private let reminderIds = (0..<20).map { "secret-vault-reminder-\($0)" }
 
 // Websites and apps share one list ("github.com", "com.instagram.android").
 // Port of isAppPackage in src/components/entry/sites.ts: keep both sets identical
@@ -296,6 +301,15 @@ public class VaultAutofillModule: Module {
   private var supported: Bool {
     if #available(iOS 17.0, *) { return buildEnabled }
     return false
+  }
+
+  private func notificationPermission(_ promise: Promise) {
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral: promise.resolve("granted")
+      default: promise.resolve("denied")
+      }
+    }
   }
 
   // MARK: Keychain (shared group only; callers check `supported` first)
@@ -736,6 +750,11 @@ public class VaultAutofillModule: Module {
       return self.supported
     }
 
+    // For the vault password's waits: keeps counting while the phone sleeps (clock.ts).
+    Function("elapsedRealtimeMs") { () -> Double in
+      return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000
+    }
+
     AsyncFunction("isServiceSelected") { (promise: Promise) in
       guard self.supported else { return promise.resolve(false) }
       ASCredentialIdentityStore.shared.getState { state in
@@ -940,6 +959,49 @@ public class VaultAutofillModule: Module {
           }
         }
         promise.resolve(true)
+      }
+    }
+
+    AsyncFunction("scheduleReminders") { (timesMs: [Double], promise: Promise) in
+      let center = UNUserNotificationCenter.current()
+      center.removePendingNotificationRequests(withIdentifiers: reminderIds)
+      let now = Date()
+      let dates = timesMs.map { Date(timeIntervalSince1970: $0 / 1000.0) }.filter { $0 > now }.sorted()
+      let group = DispatchGroup()
+      var failure: Error?
+      for (identifier, date) in zip(reminderIds, dates) {
+        let content = UNMutableNotificationContent()
+        content.title = "Secret Vault"
+        content.body = reminderText
+        let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
+        group.enter()
+        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)) { error in
+          DispatchQueue.main.async {
+            if let error = error { failure = error }
+            group.leave()
+          }
+        }
+      }
+      group.notify(queue: .main) {
+        if let failure = failure { promise.reject(failure) } else { promise.resolve(nil) }
+      }
+    }
+
+    AsyncFunction("cancelReminders") { () -> Void in
+      let center = UNUserNotificationCenter.current()
+      center.removePendingNotificationRequests(withIdentifiers: reminderIds)
+      center.removeDeliveredNotifications(withIdentifiers: reminderIds)
+    }
+
+    AsyncFunction("getNotificationPermission") { (promise: Promise) in
+      self.notificationPermission(promise)
+    }
+
+    // iOS asks only once; afterwards this just reports the state.
+    AsyncFunction("requestNotificationPermission") { (promise: Promise) in
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in
+        self.notificationPermission(promise)
       }
     }
 
