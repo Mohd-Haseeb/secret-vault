@@ -22,6 +22,17 @@ module.exports = (() => {
       this.tagB = tagB;
     }
     static fromParts(iv, ct, tag) {
+      // Same contract as the native modules: iv and ciphertext may be base64 strings or
+      // bytes, but the tag must be bytes or a tag length (Android Either<ByteArray, Int>,
+      // iOS Either<Data, Int>). A string tag fails there, so it fails here too.
+      if (typeof tag === 'string') {
+        throw new TypeError('fromParts: tag must be a Uint8Array or a tag length, not a string');
+      }
+      if (tag === undefined || typeof tag === 'number') {
+        const all = toBuf(ct);
+        const len = tag ?? 16;
+        return new AESSealedData(toBuf(iv), all.subarray(0, all.length - len), all.subarray(all.length - len));
+      }
       return new AESSealedData(toBuf(iv), toBuf(ct), toBuf(tag));
     }
     async iv(enc) {

@@ -10,6 +10,7 @@ import {
 } from 'expo-crypto';
 import { deriveKeyArgon2idNative, deriveKeyPbkdf2Native } from '../../modules/vault-autofill';
 import { bytesToBase64 } from '../utils/base64';
+import { utf8Decode } from '../utils/utf8';
 
 /**
  * Backup file = JSON:
@@ -30,6 +31,15 @@ import { bytesToBase64 } from '../utils/base64';
  * Decrypt anywhere: AES-256-GCM(key, iv, aad=utf8(cipher.aad), ciphertext||tag).
  */
 export const BACKUP_FORMAT = 'secret-vault-backup';
+/**
+ * Changes file (`*.svchanges`): edits made in the Chrome extension, for the app to apply.
+ * Same envelope and KDF section as the backup the extension had loaded, its own format name
+ * and AAD, so neither kind of file can be taken for the other.
+ */
+export const CHANGES_FORMAT = 'secret-vault-changes';
+export const CHANGES_AAD = 'secret-vault-changes:v1';
+export const CHANGES_AAD_V2 = 'secret-vault-changes:v2';
+export type EnvelopeFormat = typeof BACKUP_FORMAT | typeof CHANGES_FORMAT;
 export const BACKUP_VERSION = 1;
 export const BACKUP_VERSION_V2 = 2;
 export const BACKUP_AAD = 'secret-vault-backup:v1';
@@ -79,7 +89,7 @@ export type BackupKdfV1 = { name: string; iterations: number; salt: string };
 export type BackupKdfV2 = { name: string; t: number; m: number; p: number; salt: string };
 
 export type BackupFileV1 = {
-  format: typeof BACKUP_FORMAT;
+  format: EnvelopeFormat;
   version: 1;
   kdf: BackupKdfV1;
   cipher: { name: string; iv: string; tag: string; aad?: string };
@@ -87,7 +97,7 @@ export type BackupFileV1 = {
 };
 
 export type BackupFileV2 = {
-  format: typeof BACKUP_FORMAT;
+  format: EnvelopeFormat;
   version: 2;
   kdf: BackupKdfV2;
   cipher: { name: string; iv: string; tag: string; aad?: string };
@@ -301,7 +311,7 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /** Validates and parses the v1 or v2 envelope (no decryption). */
-export function parseBackupFile(text: string): BackupFile {
+export function parseBackupFile(text: string, format: EnvelopeFormat = BACKUP_FORMAT): BackupFile {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -309,7 +319,7 @@ export function parseBackupFile(text: string): BackupFile {
     throw new BackupError('invalid-format');
   }
   const file = parsed as Record<string, unknown> | null;
-  if (!file || typeof file !== 'object' || Array.isArray(file) || file.format !== BACKUP_FORMAT) {
+  if (!file || typeof file !== 'object' || Array.isArray(file) || file.format !== format) {
     throw new BackupError('invalid-format');
   }
   if (
@@ -376,13 +386,61 @@ export function parseBackupFile(text: string): BackupFile {
   return file as unknown as BackupFileV2;
 }
 
-/** Decrypts a serialized v1 or v2 backup. Throws BackupError. */
+function defaultAad(file: BackupFile): string {
+  if (file.format === CHANGES_FORMAT) {
+    return file.version === BACKUP_VERSION_V2 ? CHANGES_AAD_V2 : CHANGES_AAD;
+  }
+  return file.version === BACKUP_VERSION_V2 ? BACKUP_AAD_V2 : BACKUP_AAD;
+}
+
+async function openSealed(file: BackupFile, keyBytes: Uint8Array): Promise<string> {
+  const ivBytes = base64ToBytes(file.cipher.iv);
+  const tagBytes = base64ToBytes(file.cipher.tag);
+  const dataBytes = base64ToBytes(file.data);
+  try {
+    const key = await AESEncryptionKey.import(keyBytes);
+    const sealed = AESSealedData.fromParts(ivBytes, dataBytes, tagBytes);
+    const plain = await aesDecryptAsync(sealed, key, {
+      additionalData: new TextEncoder().encode(file.cipher.aad ?? defaultAad(file)),
+    });
+    return utf8Decode(plain);
+  } catch {
+    throw new BackupError('wrong-password');
+  }
+}
+
+/**
+ * Decrypts a v1 file with an already derived key (automatic backups' stored key), but only
+ * when the file was made with that key's salt and iterations; null otherwise (the user's
+ * backup password is needed then). Throws BackupError for a damaged file.
+ */
+export async function decryptWithKeyMaterial(
+  text: string,
+  material: BackupKeyMaterial,
+  format: EnvelopeFormat = BACKUP_FORMAT,
+): Promise<string | null> {
+  const file = parseBackupFile(text, format);
+  if (file.version !== BACKUP_VERSION) return null;
+  if (file.kdf.iterations !== material.iterations) return null;
+  if (file.kdf.salt !== bytesToBase64(material.salt)) return null;
+  return openSealed(file, material.key);
+}
+
+/** Decrypts a serialized v1 or v2 backup (or, with `format`, changes file). Throws BackupError. */
 export async function decryptBackup(
   text: string,
   password: string,
+  format: EnvelopeFormat = BACKUP_FORMAT,
 ): Promise<string> {
-  const file = parseBackupFile(text);
+  const file = parseBackupFile(text, format);
   const saltBytes = base64ToBytes(file.kdf.salt);
+  // expo-crypto's native fromParts takes the tag only as bytes or a length (Android
+  // `Either<ByteArray, Int>`, iOS `Either<Data, Int>`), despite typings that allow a base64
+  // string: a string tag fails conversion, which used to surface as 'wrong-password' on every
+  // restore. Decode all three parts here (before the slow KDF, so a damaged file says so).
+  base64ToBytes(file.cipher.iv);
+  base64ToBytes(file.cipher.tag);
+  base64ToBytes(file.data);
   const keyBytes =
     file.version === BACKUP_VERSION_V2
       ? await deriveBackupKeyArgon2id(password, saltBytes, {
@@ -391,16 +449,8 @@ export async function decryptBackup(
           p: file.kdf.p,
         })
       : await deriveBackupKey(password, saltBytes, file.kdf.iterations);
-  const defaultAad = file.version === BACKUP_VERSION_V2 ? BACKUP_AAD_V2 : BACKUP_AAD;
   try {
-    const key = await AESEncryptionKey.import(keyBytes);
-    const sealed = AESSealedData.fromParts(file.cipher.iv, file.data, file.cipher.tag);
-    const plain = await aesDecryptAsync(sealed, key, {
-      additionalData: new TextEncoder().encode(file.cipher.aad ?? defaultAad),
-    });
-    return new TextDecoder().decode(plain);
-  } catch {
-    throw new BackupError('wrong-password');
+    return await openSealed(file, keyBytes);
   } finally {
     keyBytes.fill(0);
   }

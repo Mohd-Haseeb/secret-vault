@@ -120,6 +120,7 @@ secret-vault/
 ├── plugins/                config plugins (signing, no-network release, dialogs, iOS)
 ├── modules/vault-autofill/ local Expo module: Android autofill, passkeys, tile; iOS bridge
 ├── targets/autofill/       iOS AutoFill Credential Provider extension
+├── extension/              companion Chrome extension (its own npm project, see its README)
 ├── scripts/                local Android build script
 ├── docs/                   architecture, design, roadmap, release, passkeys
 ├── __tests__/              Jest tests

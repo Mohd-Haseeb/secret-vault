@@ -1,4 +1,5 @@
 import type { BackupVerifyResult } from '../backup/verify';
+import type { BrowserChangesView } from './provider/useBrowserChanges';
 import type { ImportPreview, ImportSource, ImportSummary } from '../import/types';
 import type { IndexRecoveryOption } from '../storage/vaultStorage';
 import {
@@ -56,6 +57,11 @@ export type VaultState = {
   pendingReviewRequest: number;
   /** Automatic encrypted backups: folder, last result, pending changes. */
   autoBackup: AutoBackupStatus;
+  /**
+   * Changes from the Chrome extension waiting for review (from the backup folder or a picked
+   * file), without any values; null when there are none.
+   */
+  browserChanges: BrowserChangesView | null;
 };
 
 /**
@@ -236,6 +242,22 @@ export type VaultActions = {
   commitImport: () => Promise<ImportSummary | null>;
   /** Drops the parsed import and deletes the picked file's cache copy. */
   discardImportPreview: () => Promise<void>;
+
+  /** Looks in the automatic-backup folder for a changes file from Chrome (quiet). */
+  scanBrowserChanges: () => Promise<void>;
+  /** Reads a changes file the user picked; the view may then ask for the backup password. */
+  openBrowserChangesFile: (fileUri: string) => Promise<boolean>;
+  /** Opens the changes file with the backup password. False when it's wrong. */
+  unlockBrowserChanges: (password: string) => Promise<boolean>;
+  /** Re-plans with the conflicts the user chose to apply anyway. */
+  replanBrowserChanges: (include: string[]) => Promise<void>;
+  /**
+   * Always auth. Applies the ready changes plus the chosen conflicts; every other change in
+   * the file is declined. Applied/declined ids go into the next backups for Chrome.
+   */
+  applyBrowserChanges: (include: string[]) => Promise<number | null>;
+  /** Declines every change in the file. */
+  discardBrowserChanges: () => Promise<void>;
 
   /**
    * Reveal-auth (per settings), then hands a Wi-Fi entry to the system's

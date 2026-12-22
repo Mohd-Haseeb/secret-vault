@@ -2,6 +2,7 @@ import Constants from 'expo-constants';
 import { MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MIN_BACKUP_PASSWORD_LENGTH } from '../backup/constants';
 import { loadAutoBackupKeyRecord } from '../storage/autoBackupStorage';
+import { loadHandledChangeIds } from '../storage/handledChangesStorage';
 import { setUiNumber } from '../storage/uiPrefs';
 import { AutoBackupStatus, SecretSummary, StatusMessage, VaultSettings } from '../types';
 import { AutoBackupController, emptyAutoBackupStatus } from './autoBackupController';
@@ -62,6 +63,7 @@ export function useAutoBackup(args: Args): {
         argsRef.current.sessionLockedRef.current || argsRef.current.isBlocked?.() === true,
       readEntries: () => readEntriesForBackup(argsRef.current.entriesRef.current),
       appVersion: Constants.expoConfig?.version ?? 'unknown',
+      readHandledChanges: () => loadHandledChangeIds(),
       // The controller already skips unchanged statuses; this guards the rest.
       onChange: (next) => setStatus((prev) => (shallowEqualStatus(prev, next) ? prev : next)),
     });

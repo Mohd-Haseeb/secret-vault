@@ -39,6 +39,7 @@ import { usePendingSaves } from './provider/usePendingSaves';
 import { useRevealActions } from './provider/useRevealActions';
 import { useUndoBuffer } from './provider/useUndoBuffer';
 import { useWifiActions } from './provider/useWifiActions';
+import { useBrowserChanges } from './provider/useBrowserChanges';
 
 /** Both members are created once per provider, so the context value never changes. */
 type VaultInternals = { store: Store<VaultState>; actions: VaultActions };
@@ -340,6 +341,15 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   const { exportBackup, importBackup, discardExportedBackup } = useBackupActions(core);
   const { previewImport, commitImport } = useImportActions(core, importPreview);
   const { joinWifiNetwork, shareWifiQrImage } = useWifiActions(core, reveal);
+  const {
+    browserChanges,
+    scanBrowserChanges,
+    openBrowserChangesFile,
+    unlockBrowserChanges,
+    replanBrowserChanges,
+    applyBrowserChanges,
+    discardBrowserChanges,
+  } = useBrowserChanges(core, autofillSync, { isLoading, sessionLocked });
 
 
   /** Applies an index read: the entries, or the load error (never "empty" on failure). */
@@ -749,6 +759,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       pendingSaves,
       pendingReviewRequest,
       autoBackup,
+      browserChanges,
     }),
     [
       entries,
@@ -766,6 +777,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       pendingSaves,
       pendingReviewRequest,
       autoBackup,
+      browserChanges,
     ],
   );
 
@@ -820,6 +832,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       previewImport,
       commitImport,
       discardImportPreview,
+      scanBrowserChanges,
+      openBrowserChangesFile,
+      unlockBrowserChanges,
+      replanBrowserChanges,
+      applyBrowserChanges,
+      discardBrowserChanges,
       joinWifiNetwork,
       shareWifiQrImage,
       draftFromPendingSave,
@@ -884,6 +902,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       previewImport,
       commitImport,
       discardImportPreview,
+      scanBrowserChanges,
+      openBrowserChangesFile,
+      unlockBrowserChanges,
+      replanBrowserChanges,
+      applyBrowserChanges,
+      discardBrowserChanges,
       joinWifiNetwork,
       shareWifiQrImage,
       draftFromPendingSave,

@@ -32,6 +32,8 @@ export type AutoBackupDeps = {
   /** Strict read of every entry (no auth prompt). */
   readEntries: () => Promise<BackupReadResult>;
   appVersion: string;
+  /** Chrome-extension change ids handled here, written into each backup (optional). */
+  readHandledChanges?: () => Promise<string[]>;
   onChange: (status: AutoBackupStatus) => void;
   now?: () => number;
 };
@@ -355,8 +357,9 @@ export class AutoBackupController {
         const key = b64ToBytes(record.key);
         let text: string;
         try {
+          const handled = (await this.deps.readHandledChanges?.().catch(() => [])) ?? [];
           const payload = JSON.stringify(
-            backup.buildBackupPayload(read.entries, this.deps.appVersion, attemptedAt),
+            backup.buildBackupPayload(read.entries, this.deps.appVersion, attemptedAt, handled),
           );
           text = await backup.encryptBackupWithKey(payload, {
             key,

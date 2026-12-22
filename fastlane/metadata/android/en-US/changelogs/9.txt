@@ -1,0 +1,9 @@
+• Import from Chrome, Apple Passwords, Bitwarden, 1Password, LastPass, KeePass, Proton Pass or CSV
+• Automatic encrypted backups to a folder you choose
+• 2FA codes view and code-only logins
+• Password health, duplicate finder and merge
+• One-tap saving of new logins from autofill
+• Recently deleted: restore items for 30 days
+• Wi-Fi QR sharing, light theme, tablet layout
+• Fixed restoring encrypted backups
+• Many reliability and security improvements
