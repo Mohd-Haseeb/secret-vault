@@ -1,0 +1,45 @@
+Secret Vault keeps your passwords, 2FA codes and other secrets on your phone, and only on your phone. There is no account to create, no cloud to trust and no server to breach. The app doesn't even have permission to use the internet.
+
+<b>Private by design</b>
+• Everything is stored encrypted on this device, in Android's secure storage
+• No sign-up, no ads, no analytics, no trackers
+• The app has no internet permission, so it cannot send your data anywhere
+• Unlock with your fingerprint, face or screen lock; the vault locks itself when you leave
+• Copied passwords are cleared from the clipboard automatically
+• Screenshots and screen recordings of the app are blocked by default
+
+<b>Everything in one place</b>
+• Logins with username, websites and apps
+• Payment cards, bank accounts, Wi-Fi networks, API keys, SSH keys and secure notes
+• Folders, tags, pins and fast, typo-tolerant search
+• Password history keeps your last 10 passwords for each login
+• Recently deleted items can be restored for 30 days
+
+<b>Built-in 2FA codes</b>
+Scan a QR code to add two-factor authentication, then see every code in one list. Codes are generated on your phone, with no extra authenticator app.
+
+<b>Autofill in apps and browsers</b>
+Turn on autofill and Secret Vault offers your logins in apps and in Chrome, asks before saving new ones, and can fill 2FA codes too. Every fill asks for your fingerprint or screen lock, and logins for apps are tied to the app's signing certificate, so a look-alike app can't receive your password.
+
+<b>Strong passwords</b>
+• Password generator for random passwords or easy-to-type passphrases
+• Strength meter with an offline check against 100,000 common passwords
+• Password health finds weak, common, reused and old passwords, checked entirely on your device
+• Find and merge duplicate logins
+
+<b>Share Wi-Fi with a QR code</b>
+Show a QR code so guests can join your network without typing the password, or join a saved network on this phone with one tap.
+
+<b>Backups you control</b>
+Your vault is never uploaded, so backups are up to you, and Secret Vault makes them easy:
+• Export one encrypted backup file, protected with a password you choose (AES-256-GCM, PBKDF2 with 600,000 iterations)
+• Or turn on automatic backups to a folder you pick; if you pick a cloud-synced folder, that app does the syncing
+• Check a backup file or your backup password without restoring anything
+
+<b>Easy to switch</b>
+Import your passwords from Google Password Manager / Chrome, Apple Passwords, Bitwarden, 1Password, LastPass, KeePass / KeePassXC, Proton Pass or any CSV file.
+
+<b>Made for every screen</b>
+Light and dark themes, and a two-column layout on tablets, foldables and desktop windows.
+
+Please keep a backup: because Secret Vault never stores your data online, a lost phone or a forgotten backup password can't be recovered by anyone, including us.

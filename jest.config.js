@@ -12,6 +12,8 @@ module.exports = {
   preset: 'jest-expo',
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   testMatch: ['**/__tests__/**/*.test.ts', '**/__tests__/**/*.test.tsx'],
+  // The Chrome extension is its own npm project with its own tests (Vitest).
+  modulePathIgnorePatterns: ['<rootDir>/extension/'],
   testTimeout: 20000,
   transformIgnorePatterns,
   watchman: false,

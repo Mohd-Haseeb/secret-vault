@@ -6,8 +6,9 @@ import {
   type NativePasskey,
 } from '../../../modules/vault-autofill';
 import type * as BackupModule from '../../backup';
+import { loadHandledChangeIds } from '../../storage/handledChangesStorage';
 import { removePasskeyTombstones } from '../../storage/passkeyTombstones';
-import { saveSecretEntries } from '../../storage/vaultStorage';
+import { MAX_HISTORY_ITEMS, saveSecretEntries } from '../../storage/vaultStorage';
 import type { BackupImportResult } from '../../types';
 import { readEntriesForBackup } from '../backupRead';
 import { entryToNativePasskey, passkeyNativeId } from '../passkeys';
@@ -96,6 +97,8 @@ export function useBackupActions({
           backup.buildBackupPayload(
             payloadEntries,
             Constants.expoConfig?.version ?? 'unknown',
+            new Date(),
+            await loadHandledChangeIds(),
           ),
         );
         const text =
@@ -163,9 +166,19 @@ export function useBackupActions({
         const plan = backup.planBackupMerge(entriesRef.current, payload.entries);
         const toSave = plan.toWrite.map((item) => {
           const websites = item.summary.websites;
-          const { deletedAt: _deletedAt, ...summary } = item.summary;
+          const { deletedAt: _deletedAt, needsReview: _needsReview, ...summary } = item.summary;
+          // The index flags describe what is stored, so derive them from the restored values
+          // rather than trusting the file's summary (an old or edited file could disagree).
+          const secretFieldKeys = item.secretFields
+            .filter((field) => field.value.length > 0)
+            .map((field) => field.key);
+          const historyCount = Math.min(item.history.length, MAX_HISTORY_ITEMS);
           return {
             ...summary,
+            hasTotp: item.totp ? true : undefined,
+            codeOnly: summary.codeOnly && item.totp ? true : undefined,
+            secretFieldKeys: secretFieldKeys.length > 0 ? secretFieldKeys : undefined,
+            historyCount: historyCount > 0 ? historyCount : undefined,
             websites: websites ? normalizeWebsites(websites.join(' ')) : undefined,
             secret: item.secret,
             secretFields: item.secretFields,

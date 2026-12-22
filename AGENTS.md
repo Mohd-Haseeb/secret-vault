@@ -11,7 +11,8 @@ This repository is a local-only secret manager mobile app built with Expo, React
 - No cloud sync
 - Data leaves the app only as password-encrypted backup files (manual, or automatic to a folder
   the user picks) or what the user hands to the OS (Wi-Fi join, share sheet); other apps'
-  exports can be imported once (see Security model)
+  exports can be imported once, and encrypted changes files from the companion Chrome
+  extension are applied after review (see Security model)
 
 ## Current architecture
 
@@ -28,7 +29,7 @@ This repository is a local-only secret manager mobile app built with Expo, React
     `useUndoBuffer`, `useClipboard`, `useRevealActions`, `useAutofillSync`, `usePasskeySync`
     (sync-before-wipe), `usePendingSaves` (one-tap saves), `useEntryActions`, `useMergeEntries`,
     `usePasswordHealth`, `useBackupActions`, `useImportActions`, `useWifiActions`,
-    `useIndexRecovery`, `useAutofillActions`. Pure helpers in `provider/helpers.ts`, lazy
+    `useIndexRecovery`, `useAutofillActions`, `useBrowserChanges` (changes from Chrome). Pure helpers in `provider/helpers.ts`, lazy
     module loaders in `provider/lazyModules.ts`. Hooks `lockNow` needs (activity, undo, import
     preview) are called before it. Add new actions as a hook there, not inline in the core
 - `src/storage/vaultStorage.ts`
@@ -111,6 +112,9 @@ This repository is a local-only secret manager mobile app built with Expo, React
     `docs/DESIGN.md` before changing UI
 - `scripts/build-android.sh`
   - local Android builds (`dev` variant, signed `release` APK, Play `bundle`)
+- `fastlane/metadata/android/en-US/`, `scripts/store-assets/`, `docs/PLAY_STORE.md`, `docs/PRIVACY.md`
+  - Play listing text and images (regenerated from device captures), console answers, privacy
+    policy. Keep them in step with features and with the Security model
 - `src/screens/VaultListScreen.tsx`
   - main vault browsing screen
   - sidebar + entry grid on expanded windows
@@ -330,6 +334,13 @@ secrets, password history), encrypted with a user-chosen password:
   "Stronger (Argon2id)" only when `hasNativeArgon2id()`: iOS restores v2 files (slowly, in JS)
   but doesn't create them. The `Sodium` pod (libsodium) was tried for iOS and removed: its
   prebuilt library didn't link in the CI build
+- `decryptBackup` hands iv, ciphertext and tag to expo-crypto's `AESSealedData.fromParts` as
+  bytes: the native side (Android `Either<ByteArray, Int>`, iOS `Either<Data, Int>`) rejects a
+  base64-string tag despite the typings, which once made every restore fail as "wrong
+  password". The Jest mock (`__tests__/support/expoCryptoMock.js`) enforces the same rule.
+  Plaintext is decoded with `utf8Decode` (`src/utils/utf8.ts`), not a bare `TextDecoder`
+- restore derives the index flags (`hasTotp`, `secretFieldKeys`, `historyCount`, `codeOnly`)
+  from the restored values; `needsReview` is never written to or read from a backup
 - export requires device auth whenever the device has a screen lock (without one there is
   nothing to prompt with); minimum backup password length is 10
 - export reads every value strictly and creates no file if any entry can't be read
@@ -408,6 +419,41 @@ installs, `AUTO_BACKUP_ENABLED_FOR_NEW_USERS`). Backups are written to a folder 
 - Sending Wi-Fi credentials *to another phone* as a system "join network" offer (Android's
   Quick Share Wi-Fi, iOS's password sharing) is not available to apps; the QR image is the
   closest equivalent
+
+### Changes from Chrome: an explicit, user-requested change to the model
+
+The companion extension (`extension/`) opens backups read-only and records
+logins added or edited in the browser in an encrypted change log. It writes the log to
+`SecretVault-changes-<browser id>.svchanges` in the backup folder (synced by a tool the user
+chose, e.g. Syncthing over Wi-Fi; the app still has no network) or as a file the user moves.
+
+- Envelope: the backup envelope (`backupCrypto.ts`) with format `secret-vault-changes` and AAD
+  `secret-vault-changes:v1`/`:v2`, made with the KDF section of the backup the extension loaded.
+  So the app opens it with the stored automatic-backup key when salt and iterations match
+  (`decryptWithKeyMaterial`, no prompt: it only reads), else asks for the backup password. A
+  changes file can't pass for a backup or the other way round (format check + AAD)
+- Payload (`src/backup/changesData.ts`, parsed strictly, max 500): ordered `create` (login
+  fields, `entryId` chosen by the extension) and `update` (partial fields + `baseUpdatedAt`).
+  Logins only; no deletes. Port of the extension's `src/shared/changes.ts`: keep in step
+- Found by `useBrowserChanges` on unlock and foreground (Android SAF folder, iOS app
+  `Documents/Backups`; not an iOS bookmarked folder: there the user picks the file on the
+  Backup screen, "Apply changes from Chrome"). The decrypted file stays in a ref, dropped on
+  lock; screens get a value-free plan (`VaultState.browserChanges`). A vault-list banner opens
+  `BrowserChangesScreen`
+- Conflicts: applying sets `updatedAt = change.at`, so later browser edits chain; a login
+  changed on the phone since is a conflict, applied only if the user ticks it. Missing,
+  trashed, non-login and already-existing targets are skipped
+- Applying always needs `ensureStrongAccess`. Updates read strictly; the old password goes to
+  history. Creates get `needsReview` and a unique label ("X (Chrome)"). Autofill is re-mirrored
+  and the backup marked dirty. If one change fails, later changes to the same login are held
+  back, applied ids are recorded and the file is kept for a retry
+- Handled ids (applied or declined), never values, go to AsyncStorage
+  `local-secret-vault.handledChanges` (180 days, max 2000) and into every backup as the
+  optional `handledChanges` field. The extension drops them from its log when it loads that
+  backup. A file whose changes are all handled is deleted silently; the processed file is
+  deleted after apply/discard
+- `__tests__/browserChanges.test.ts` opens a fixture written by the extension's own code
+  (regenerate with the extension's `scripts/generate-changes-fixture.ext-test.ts`)
 
 ### Import from other apps: plaintext files, read once
 
@@ -517,6 +563,11 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 
 - Do not add a backend or sync flow unless explicitly requested
 - Do not change the backup format or KDF parameters without versioning (`version` field)
+- The Chrome extension in `extension/` (its own npm project) reads backup files with
+  ports of `src/backup/backupCrypto.ts`, `backupData.ts`, `isAppPackage`, `totp.ts`, the
+  strength meter, health checks, generators and bundled data, and writes changes files that
+  `src/backup/changesData.ts` parses: keep them in step when changing the format, payload,
+  matching lists, TOTP parsing or the changes format (bump its `version`)
 - Do not weaken the local-only security model without calling it out explicitly
 - Prefer platform or Expo-supported security APIs over random third-party crypto packages
 - Release Android builds have no `INTERNET` permission (`withReleaseNoNetwork`), so "no
@@ -553,6 +604,8 @@ Also in `expo-secure-store`: `local-secret-vault.autoBackupKey` (derived backup 
 - one-tap autofill save (no app switch), "Never save for this site", "New" marker on auto-saved logins
 - guided recovery of a damaged vault index
 - import from other password managers (Chrome/Google, Apple, Bitwarden, 1Password, LastPass, KeePass, Proton Pass, generic CSV)
+- apply logins added or edited in the Chrome extension (changes file via the backup folder,
+  reviewed, conflicts flagged, device auth)
 - Quick Settings tile and launcher shortcuts (Android)
 - passkeys in Android's sign-in sheet (Android 14+, opt-in with Autofill), synced into the vault and backups
 - tags

@@ -499,6 +499,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
     [navigation],
   );
   const openSettings = useCallback(() => navigation.navigate('Settings'), [navigation]);
+  const openBrowserChanges = useCallback(() => navigation.navigate('BrowserChanges'), [navigation]);
 
   const resetFilters = useCallback(() => {
     setActiveTag(null);
@@ -595,6 +596,7 @@ const VaultListScreen: React.FC<Props> = ({ navigation, route }) => {
       onSnoozeBackup={snoozeBackupNudge}
       onOpenBackup={openBackup}
       onOpenSettings={openSettings}
+      onOpenBrowserChanges={openBrowserChanges}
       style={styles.nudge}
     />
   );

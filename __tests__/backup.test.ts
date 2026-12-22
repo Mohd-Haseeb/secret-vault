@@ -143,6 +143,12 @@ describe('backup payload and merge', () => {
     expect(backupFileName(new Date('2026-03-04T10:00:00Z'))).toBe('secret-vault-2026-03-04.svbackup');
   });
 
+  it('leaves the device-local "New" marker out of backups', () => {
+    const e = entry('a', 'A');
+    const payload = buildBackupPayload([{ ...e, summary: { ...e.summary, needsReview: true } }], '1.0.0');
+    expect(payload.entries[0].summary).not.toHaveProperty('needsReview');
+  });
+
   it('parses payloads and rejects malformed entries', () => {
     const json = JSON.stringify(buildBackupPayload([entry('a', 'A')], '1'));
     expect(parseBackupPayload(json)?.entries[0].secret).toBe('secret-a');

@@ -18,22 +18,31 @@ export type BackupPayload = {
   exportedAt: string;
   appVersion: string;
   entries: BackupEntry[];
+  /**
+   * Ids of Chrome-extension changes this vault has handled (src/backup/changesData.ts), so
+   * the extension can drop them from its log. Optional and additive: restore ignores it.
+   */
+  handledChanges?: string[];
 };
 
 export function buildBackupPayload(
   entries: BackupEntry[],
   appVersion: string,
   now: Date = new Date(),
+  handledChanges: readonly string[] = [],
 ): BackupPayload {
   return {
     exportedAt: now.toISOString(),
     appVersion,
+    ...(handledChanges.length > 0 ? { handledChanges: [...handledChanges] } : {}),
     entries: entries.map((entry) => {
       const {
         lastViewedAt: _v,
         lastCopiedAt: _c,
         lastAutofilledAt: _a,
         deletedAt: _d,
+        // Device-local UI state ("New" marker on one-tap saves), never part of a backup.
+        needsReview: _r,
         ...summary
       } = entry.summary;
       return { ...entry, summary };

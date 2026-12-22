@@ -39,6 +39,8 @@ npx expo-doctor
 - autofill: "Use a different autofill service" switches back to Google Password Manager
 - autofill: edit/delete a login and confirm suggestions update
 - password generator and strength meter
+- backup: export a backup, "Check file without restoring" shows the right entry count, delete
+  an entry and restore the file (the entry comes back); restore an automatic backup file too
 - restart the Android device and reopen the app
 - verify previously saved secrets still load after reboot
 
@@ -159,6 +161,8 @@ For the Android installed build, explicitly verify:
 - auth-on-reveal still prompts through the device's configured unlock method
 
 ## Release checklist
+
+Play Console listing, App content answers and store images: `docs/PLAY_STORE.md`.
 
 - verify README accuracy
 - verify bundle identifier and app metadata

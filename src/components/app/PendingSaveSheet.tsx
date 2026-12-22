@@ -11,7 +11,14 @@ import { Button, haptics, Sheet, useConfirm } from '../ui';
 type Props = { navigationRef: NavigationContainerRefWithCurrent<RootStackParamList> };
 
 /** Screens where a popup would interrupt typing, a scan or a file flow; the sheet waits. */
-export const PENDING_SAVE_HOLD_ROUTES: readonly string[] = ['SecretEditor', 'Backup', 'Import', 'TotpScan', 'Onboarding'];
+export const PENDING_SAVE_HOLD_ROUTES: readonly string[] = [
+  'SecretEditor',
+  'Backup',
+  'Import',
+  'BrowserChanges',
+  'TotpScan',
+  'Onboarding',
+];
 
 const currentRouteName = (ref: Props['navigationRef']): string | undefined =>
   ref.isReady() ? ref.getCurrentRoute()?.name : undefined;

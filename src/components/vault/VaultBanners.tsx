@@ -25,6 +25,15 @@ export function selectBackupOn({ autoBackup: b }: VaultState): boolean | null {
   return b.ready ? b.enabled && b.configured : null;
 }
 
+/** "3 changes from Chrome on Linux", or null when there's nothing to review (a string, cheap to select). */
+export function selectBrowserChangesTitle({ browserChanges: c }: VaultState): string | null {
+  if (!c) return null;
+  const n = c.items.length;
+  if (c.needsPassword) return `Changes from ${c.deviceName}`;
+  if (n === 0) return null;
+  return `${n} ${n === 1 ? 'change' : 'changes'} from ${c.deviceName}`;
+}
+
 export function selectAutofillNeedsSetup({ autofill, settings }: VaultState): boolean {
   return (
     Platform.OS === 'android' &&
@@ -43,6 +52,7 @@ type Props = {
   onSnoozeBackup: () => void;
   onOpenBackup: (section?: 'restore' | 'check') => void;
   onOpenSettings: () => void;
+  onOpenBrowserChanges: () => void;
   style?: StyleProp<ViewStyle>;
 };
 
@@ -60,6 +70,7 @@ export function useVaultBannerState(
   const backupOn = useVaultState(selectBackupOn);
   const backupStaleSince = useVaultState(selectBackupStaleSince);
   const passwordReminder = useBackupReminder();
+  const browserChangesTitle = useVaultState(selectBrowserChangesTitle);
 
   const backupBroken = !!backupError;
   const backupNotSetUp =
@@ -68,7 +79,8 @@ export function useVaultBannerState(
 
   const hasBanner =
     canNudge &&
-    (backupBroken ||
+    (!!browserChangesTitle ||
+      backupBroken ||
       !!backupStaleSince ||
       passwordReminder.due ||
       backupNotSetUp ||
@@ -76,6 +88,7 @@ export function useVaultBannerState(
 
   return {
     hasBanner,
+    browserChangesTitle,
     backupError,
     backupStaleSince,
     passwordReminder,
@@ -92,10 +105,12 @@ const VaultBanners: React.FC<Props> = ({
   onSnoozeBackup,
   onOpenBackup,
   onOpenSettings,
+  onOpenBrowserChanges,
   style,
 }) => {
   const {
     hasBanner,
+    browserChangesTitle,
     backupError,
     backupStaleSince,
     passwordReminder,
@@ -104,6 +119,19 @@ const VaultBanners: React.FC<Props> = ({
   } = useVaultBannerState(canNudge, nudgeDismissed, backupSnoozedUntil);
 
   if (!hasBanner) return null;
+
+  if (browserChangesTitle) {
+    return (
+      <Callout
+        icon="sync-outline"
+        title={browserChangesTitle}
+        body="Logins you saved or edited in Chrome are waiting. Nothing changes until you review them."
+        actionLabel="Review"
+        onAction={onOpenBrowserChanges}
+        style={style}
+      />
+    );
+  }
 
   if (backupError) {
     return (

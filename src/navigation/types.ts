@@ -32,6 +32,8 @@ export type RootStackParamList = {
   Backup: { section?: 'restore' | 'check' } | undefined;
   /** Import from another password manager. Safe to navigate to from onboarding. */
   Import: undefined;
+  /** Review logins added or edited in the Chrome extension (changes file) and apply them. */
+  BrowserChanges: undefined;
   /** Soft-deleted entries (Recently Deleted / Trash, auto-purged after 30 days). */
   Trash: undefined;
   /** First-run setup flow (src/screens/onboarding). Also reachable from Settings → About. */

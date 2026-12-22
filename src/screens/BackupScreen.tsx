@@ -89,6 +89,7 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
     noteLeavingApp,
     scanOrphanedSecrets,
     recoverOrphanedSecrets,
+    openBrowserChangesFile,
   } = useVaultActions();
   const headerHeight = useHeaderHeight();
   const restoreFirst = route.params?.section === 'restore';
@@ -233,6 +234,23 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
         setResult(null);
         setVerified(null);
         setImportFailed(false);
+      }
+    } catch {
+      haptics.warning();
+    } finally {
+      picking.current = false;
+    }
+  };
+
+  /** A changes file from Secret Vault for Chrome, picked by hand (e.g. iOS, or no shared folder). */
+  const pickChanges = async () => {
+    if (picking.current || busy) return;
+    picking.current = true;
+    try {
+      noteLeavingApp();
+      const res = await DocumentPicker.getDocumentAsync({ type: '*/*', copyToCacheDirectory: true });
+      if (!res.canceled && res.assets[0] && (await openBrowserChangesFile(res.assets[0].uri))) {
+        navigation.navigate('BrowserChanges');
       }
     } catch {
       haptics.warning();
@@ -470,6 +488,13 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
           ) : null}
         </View>
       ) : null}
+      <ListRow
+        icon="sync-outline"
+        title="Apply changes from Chrome"
+        subtitle="A .svchanges file saved by Secret Vault for Chrome"
+        onPress={() => void pickChanges()}
+        disabled={busy}
+      />
     </Section>
   );
 

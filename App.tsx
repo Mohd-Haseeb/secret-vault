@@ -32,6 +32,7 @@ const loadPasswordHealth = () => require('./src/screens/PasswordHealthScreen').d
 const loadBackup = () => require('./src/screens/BackupScreen').default;
 const loadDuplicates = () => require('./src/screens/DuplicatesScreen').default;
 const loadImport = () => require('./src/screens/ImportScreen').default;
+const loadBrowserChanges = () => require('./src/screens/BrowserChangesScreen').default;
 const loadTrash = () => require('./src/screens/TrashScreen').default;
 const loadTotpScan = () => require('./src/screens/TotpScanScreen').default;
 const loadSecretDetail = () => require('./src/screens/SecretDetailScreen').default;
@@ -231,6 +232,12 @@ function ThemedApp() {
                     animation: anim('fade_from_bottom'),
                     freezeOnBlur: false,
                   }}
+                />
+                <Stack.Screen
+                  name="BrowserChanges"
+                  getComponent={loadBrowserChanges}
+                  // Not frozen: clears a typed backup password on lock.
+                  options={{ title: 'Changes from Chrome', freezeOnBlur: false }}
                 />
                 <Stack.Screen
                   name="Trash"
