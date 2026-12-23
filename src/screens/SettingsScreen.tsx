@@ -43,6 +43,8 @@ const screenshotFooter =
     : 'Blocks screenshots and screen recordings in the installed app, not in Expo Go.';
 
 const appVersion = Constants.expoConfig?.version ?? null;
+/** iOS builds share a version, so the build number tells which code is installed. */
+const iosBuild = Platform.OS === 'ios' ? Constants.expoConfig?.ios?.buildNumber : undefined;
 
 const SettingsScreen: React.FC<Props> = ({ navigation }) => {
   const { colors } = useTheme();
@@ -272,7 +274,7 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
           icon="shield-checkmark-outline"
           iconColor={colors.success}
           title="Secret Vault"
-          value={appVersion ? `Version ${appVersion}` : undefined}
+          value={appVersion ? `Version ${appVersion}${iosBuild ? ` (${iosBuild})` : ''}` : undefined}
         />
         <ListRow
           icon="hand-right-outline"

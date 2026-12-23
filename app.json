@@ -12,12 +12,13 @@
         "ITSAppUsesNonExemptEncryption": false,
         "UIFileSharingEnabled": true,
         "LSSupportsOpeningDocumentsInPlace": true,
-        "NSFaceIDUsageDescription": "Use Face ID to unlock Secret Vault and reveal protected secrets."
+        "NSFaceIDUsageDescription": "Use Face ID to unlock Secret Vault and reveal protected secrets.",
+        "NSPhotoLibraryAddUsageDescription": "Secret Vault adds a Wi-Fi QR code or an attached picture to your photos only when you choose Save Image."
       }
     },
     "android": {
       "package": "com.gravityinfinite.secretvault",
-      "versionCode": 9,
+      "versionCode": 10,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#06111f",
@@ -52,6 +53,13 @@
           "microphonePermission": false,
           "recordAudioAndroid": false,
           "barcodeScannerEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Secret Vault only gets the photos you pick, to attach them to an entry or read a QR code.",
+          "microphonePermission": false
         }
       ]
     ],

@@ -200,13 +200,13 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
   }, []);
 
 
-  const lockNow = useCallback(() => {
+  const lock = useCallback((keepExpiringCopy: boolean) => {
     if (sessionLockedRef.current) {
       return;
     }
     void discardImportPreview();
     void flushActivity();
-    void clearClipboardOnLock();
+    void clearClipboardOnLock(keepExpiringCopy);
     cancelPasswordRequestRef.current();
     // No plaintext survives a lock: the deleted entry's values go with Undo.
     clearPendingUndo();
@@ -218,6 +218,15 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     clearWifiQrImagesIfLoaded();
     clearOpenedAttachmentsIfLoaded();
   }, [clearClipboardOnLock, clearPendingUndo, discardImportPreview, flushActivity, setSessionLocked]);
+
+  /** The user locked the vault. */
+  const lockNow = useCallback(() => lock(false), [lock]);
+
+  /**
+   * The app was left. On iOS a copied value stays for the app it was copied for, and iOS removes
+   * it at the clipboard timeout; wiping it here made it impossible to paste anywhere.
+   */
+  const lockOnLeaving = useCallback(() => lock(Platform.OS === 'ios'), [lock]);
 
 
   const maybeAutoPrompt = useCallback(() => {
@@ -257,12 +266,12 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           // that's a real exit, so the normal lock rules apply.
           leftActiveAtRef.current ??= Date.now();
           if (LOCK_TIMEOUT_MS[settingsRef.current.lockTimeout] === 0) {
-            lockNow();
+            lockOnLeaving();
           }
         }
       }
     },
-    [lockNow],
+    [lockOnLeaving],
   );
 
   /** The phone's own prompt: biometrics, or its PIN, pattern or password. */
@@ -522,7 +531,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
     clearClipboardIfDue,
     flushActivity,
     loadGate,
-    lockNow,
+    lockOnLeaving,
     maybeAutoPrompt,
     readIndex,
     refreshAutofillStatus,
@@ -618,7 +627,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           applyUsageEvents,
           clearClipboardIfDue,
           flushActivity,
-          lockNow,
+          lockOnLeaving,
           maybeAutoPrompt,
           refreshAutofillStatus,
           refreshPendingSaves,
@@ -639,6 +648,10 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
           autoBackupAppStateRef.current(nextState);
           // The app may be killed in the background: write pending activity stamps now.
           void flushActivity();
+          // iOS only: Control Center, a permission alert or the app switcher is in front, and the
+          // user hasn't left yet. Leaving, or locking the phone, always goes on to `background`.
+          // The privacy cover below hides the vault meanwhile.
+          if (nextState === 'inactive') return;
           if (leftActiveAtRef.current === null) {
             leftActiveAtRef.current = Date.now();
           }
@@ -654,7 +667,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
             !settingsExcursionRef.current &&
             LOCK_TIMEOUT_MS[settingsRef.current.lockTimeout] === 0
           ) {
-            lockNow();
+            lockOnLeaving();
           }
           return;
         }
@@ -675,7 +688,7 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
             ? Math.max(timeout, SETTINGS_EXCURSION_GRACE_MS)
             : timeout;
           if (Date.now() - leftAt >= allowed) {
-            lockNow();
+            lockOnLeaving();
           }
         }
 
@@ -714,6 +727,18 @@ export const VaultProvider: React.FC<React.PropsWithChildren> = ({
       void ScreenCapture.allowScreenCaptureAsync().catch(() => undefined);
     };
   }, [settings.blockScreenshots]);
+
+  // iOS: blurs the app natively while it's `inactive`, so the app switcher shows no entry
+  // (PrivacyCover handles Reduce Transparency). Android's FLAG_SECURE (above) does this already.
+  useEffect(() => {
+    if (Platform.OS !== 'ios') return;
+    void ScreenCapture.enableAppSwitcherProtectionAsync(1).catch((error) => {
+      console.warn('Failed to enable the app switcher cover', error);
+    });
+    return () => {
+      void ScreenCapture.disableAppSwitcherProtectionAsync().catch(() => undefined);
+    };
+  }, []);
 
 
   const completeUnlock = useCallback(() => {

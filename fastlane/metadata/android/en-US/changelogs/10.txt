@@ -1,0 +1,6 @@
+• Fixed: encrypted backups can be restored again, including ones made with earlier versions
+• Save a backup straight to a folder on your phone
+• Every new backup is checked as soon as it's made
+• Clearer messages when a backup file is damaged or incomplete
+• If part of a backup is damaged, everything else is still restored
+• Reliability and security improvements

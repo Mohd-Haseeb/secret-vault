@@ -70,14 +70,18 @@ const AutofillSettings: React.FC = () => {
   }
 
   if (!autofill.supported) {
-    if (!isAndroid) return null;
     return (
       <Section title="Autofill">
         <ListRow
           icon="information-circle-outline"
           iconColor={colors.info}
           title="Not available in this build"
-          subtitle="Autofill works in the installed Android app, not in Expo Go."
+          subtitle={
+            isAndroid
+              ? 'Autofill works in the installed Android app, not in Expo Go.'
+              : 'Autofill and passkeys need iOS 17 and a version signed with a paid Apple Developer account. Until then, copy a password and paste it where you need it.'
+          }
+          subtitleLines={4}
         />
       </Section>
     );

@@ -13,6 +13,7 @@ import { Button, EmptyState, haptics } from '../components/ui';
 import { RootStackParamList } from '../navigation/types';
 import { radii, themes } from '../theme';
 import { ForcedTheme, makeStyles, useTheme } from '../theming';
+import { HAS_PHOTO_PICKER, pickPhoto } from '../utils/pickPhoto';
 import {
   addMigrationPayload,
   addScannedAccount,
@@ -117,8 +118,7 @@ const TotpScanScreen: React.FC<Props> = ({ navigation, route }) => {
     if (importing) navigation.setOptions({ title: 'Scan export codes' });
   }, [importing, navigation]);
 
-  // The camera never runs behind the lock screen, and on iOS this screen is a
-  // modal that would draw above the lock overlay: leave it when the vault locks.
+  // The camera never runs behind the lock screen: leave it when the vault locks.
   useEffect(() => {
     if (!sessionLocked) return;
     if (importing) clearImportSession();
@@ -306,13 +306,17 @@ const TotpScanScreen: React.FC<Props> = ({ navigation, route }) => {
     setPicking(true);
     let uri: string | null = null;
     try {
-      noteLeavingApp();
-      const res = await DocumentPicker.getDocumentAsync({
-        type: 'image/*',
-        copyToCacheDirectory: true,
-      });
-      if (res.canceled || !res.assets[0]) return;
-      uri = res.assets[0].uri;
+      if (HAS_PHOTO_PICKER) {
+        uri = (await pickPhoto())?.uri ?? null;
+      } else {
+        noteLeavingApp();
+        const res = await DocumentPicker.getDocumentAsync({
+          type: 'image/*',
+          copyToCacheDirectory: true,
+        });
+        uri = res.canceled ? null : (res.assets[0]?.uri ?? null);
+      }
+      if (!uri) return;
       const results = await scanFromURLAsync(uri, ['qr']);
       // Locked or closed meanwhile: nothing from the image is kept.
       if (!aliveRef.current || lockedRef.current) return;

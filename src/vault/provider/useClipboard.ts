@@ -99,10 +99,13 @@ export function useClipboard({
     }
   }, [clearClipboardIfOwned]);
 
-  /** On lock: immediately wipe any JS-owned or native-sensitive clipboard value. */
-  const clearClipboardOnLock = useCallback(async () => {
+  /**
+   * On lock: wipes the copied value at once. `keepExpiringCopy` leaves a native copy alone, for
+   * iOS, where the system itself removes it at the timeout (`expirationDate`).
+   */
+  const clearClipboardOnLock = useCallback(async (keepExpiringCopy = false) => {
     await clearClipboardIfOwned();
-    if (nativeClipActiveRef.current) {
+    if (nativeClipActiveRef.current && !keepExpiringCopy) {
       nativeClipActiveRef.current = false;
       try {
         await clearSensitiveClipboard?.();

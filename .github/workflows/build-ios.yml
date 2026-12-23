@@ -46,6 +46,8 @@ env:
   CI: "1"
   EXPO_NO_TELEMETRY: "1"
   BUNDLE_ID: com.gravityinfinite.secretvault
+  # For prebuild (CFBundleVersion) and for the config Xcode embeds during the build.
+  IOS_BUILD_NUMBER: ${{ github.run_number }}
 
 jobs:
   build-ipa:
@@ -106,7 +108,10 @@ jobs:
 
           APP_PROJECT=$(find ios -maxdepth 1 -name "*.xcodeproj" ! -name "Pods.xcodeproj" | head -n 1)
           if [ -n "$APP_PROJECT" ]; then
-            SCHEME=$(xcodebuild -list -project "$APP_PROJECT" -json 2>/dev/null | jq -r '.project.schemes[0]' 2>/dev/null || echo "")
+            # Prefer the app's own scheme: with ios_autofill the extension's can be listed first.
+            SCHEME=$(xcodebuild -list -project "$APP_PROJECT" -json 2>/dev/null \
+              | jq -r --arg app "$(basename "$APP_PROJECT" .xcodeproj)" \
+                '.project.schemes | if index($app) then $app else .[0] end' 2>/dev/null || echo "")
             if [ -z "$SCHEME" ] || [ "$SCHEME" = "null" ]; then
               SCHEME=$(basename "$APP_PROJECT" .xcodeproj)
             fi
@@ -354,6 +359,7 @@ jobs:
         if: always()
         run: |
           echo "### 📱 Secret Vault iOS Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Code**: \`${{ github.ref_name }}\` at \`$(git rev-parse --short HEAD)\`, build ${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
           if ls ios/build/*.ipa 1> /dev/null 2>&1; then
             echo "✅ **IPA Generated Successfully!**" >> $GITHUB_STEP_SUMMARY
             echo "- **Signing Mode**: ${{ steps.sign-setup.outputs.has_signing == 'true' && '🔐 Signed' || '⚠️ Unsigned (Ready for Sideloading)' }}" >> $GITHUB_STEP_SUMMARY

@@ -62,7 +62,7 @@ means. The full model, including the opt-in changes (autofill, passkeys, backups
 - The vault starts locked on cold start (when device auth is available) and locks again after
   the lock timeout.
 - Clipboard content is auto-cleared after a configurable timeout if it still holds the copied
-  secret.
+  secret, and at once when you lock the vault yourself.
 - Screenshot blocking is wired through `expo-screen-capture`.
 
 ## Backups and import

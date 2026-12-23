@@ -93,10 +93,12 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
 
 /**
  * Animate the next layout change (rows appearing, disappearing or moving).
- * Call right before the state update. Skipped when reduced motion is on.
+ * Call right before the state update. Skipped when reduced motion is on, and on iOS: React
+ * Native 0.88 runs these only there (`enableLayoutAnimationsOnIOS`), where they also catch
+ * whatever else changes in the same update, such as a screen or sheet closing.
  */
 export function animateNextLayout(kind: 'list' | 'expand' = 'list') {
-  if (isReduceMotionEnabled()) return;
+  if (Platform.OS === 'ios' || isReduceMotionEnabled()) return;
   LayoutAnimation.configureNext(
     kind === 'expand'
       ? LayoutAnimation.create(motion.duration.medium, 'easeInEaseOut', 'opacity')

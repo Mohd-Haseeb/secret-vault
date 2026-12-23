@@ -1,12 +1,13 @@
 import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
 import React, { useEffect, useRef, useState } from 'react';
-import { Image, Modal, Text, View } from 'react-native';
+import { Image, Modal, Platform, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { discardOpenedAttachment } from '../../storage/attachmentCleanup';
 import { layout } from '../../theme';
 import { makeStyles, useTheme } from '../../theming';
 import type { AttachmentMeta } from '../../types';
+import { HAS_PHOTO_PICKER, pickPhoto } from '../../utils/pickPhoto';
 import {
   formatFileSize,
   MAX_ATTACHMENT_BYTES,
@@ -24,6 +25,9 @@ type Props = {
 };
 
 const ADDING = '__add';
+const ADDING_PHOTO = '__addPhoto';
+/** iOS can't close the viewer once a share sheet is open on top of it, so it closes first. */
+const IOS_VIEWER_DISMISS_MS = 350;
 
 const isImage = (file: AttachmentMeta) => file.mime.startsWith('image/');
 
@@ -103,6 +107,17 @@ const AttachmentsSection: React.FC<Props> = ({ entryId, files, focused }) => {
       if (added) haptics.success();
     });
 
+  const addPhoto = () =>
+    run(ADDING_PHOTO, async () => {
+      let photo: Awaited<ReturnType<typeof pickPhoto>> = null;
+      try {
+        photo = await pickPhoto();
+      } catch {
+        showStatusMessage({ tone: 'error', text: 'Couldn’t open your photos.' });
+      }
+      if (photo && (await addAttachment(entryId, photo))) haptics.success();
+    });
+
   /** Decrypts the file, unless the vault locked or the screen was left meanwhile. */
   const decrypt = async (file: AttachmentMeta): Promise<string | null> => {
     const version = latest.current.lockVersion;
@@ -130,8 +145,24 @@ const AttachmentsSection: React.FC<Props> = ({ entryId, files, focused }) => {
             }
             const uri = openedUri ?? (await decrypt(file));
             if (!uri) return;
+            const fromViewer = Platform.OS === 'ios' && !!openedUri;
+            if (fromViewer) {
+              const version = latest.current.lockVersion;
+              setViewer(null);
+              await new Promise((resolve) => setTimeout(resolve, IOS_VIEWER_DISMISS_MS));
+              const { lockVersion: now, focused: inFront, mounted } = latest.current;
+              if (now !== version || !inFront || !mounted) {
+                await discardOpenedAttachment(uri);
+                return;
+              }
+            }
             noteLeavingApp();
-            await Sharing.shareAsync(uri, { mimeType: file.mime, dialogTitle: 'Open with' });
+            try {
+              await Sharing.shareAsync(uri, { mimeType: file.mime, dialogTitle: 'Open with' });
+            } finally {
+              // The viewer would have deleted its copy when it closed.
+              if (fromViewer) await discardOpenedAttachment(uri);
+            }
           } catch {
             showStatusMessage({ tone: 'error', text: 'Couldn’t open that file in another app.' });
           }
@@ -189,11 +220,23 @@ const AttachmentsSection: React.FC<Props> = ({ entryId, files, focused }) => {
             />
           </View>
         ))}
+        {HAS_PHOTO_PICKER ? (
+          <ListRow
+            key="add-photo"
+            icon="image-outline"
+            title="Add photo"
+            subtitle="From your photo library"
+            onPress={() => void addPhoto()}
+            chevron={false}
+            loading={busy === ADDING_PHOTO}
+            disabled={busy !== null && busy !== ADDING_PHOTO}
+          />
+        ) : null}
         <ListRow
           key="add"
           icon="attach-outline"
           title="Add file"
-          subtitle="Photo, scan, PDF or any other file"
+          subtitle={HAS_PHOTO_PICKER ? 'PDF, scan or anything else in Files' : 'Photo, scan, PDF or any other file'}
           onPress={() => void add()}
           chevron={false}
           loading={busy === ADDING}

@@ -616,7 +616,9 @@ const SecretDetailScreen: React.FC<Props> = ({ navigation, route }) => {
         {isPasskey ? (
           <Section
             title="Passkey"
-            footer={`Signs you in to ${passkeySite} without a password. Works through Android's sign-in sheet. The private key stays on this device and in your encrypted backups; it can't be shown or copied.`}
+            footer={`Signs you in to ${passkeySite} without a password. ${
+              Platform.OS === 'ios' ? '' : "Works through Android's sign-in sheet. "
+            }The private key stays on this device and in your encrypted backups; it can't be shown or copied.`}
           >
             <ListRow
               icon={passkeyApp ? 'phone-portrait-outline' : 'globe-outline'}

@@ -66,7 +66,7 @@ backup) and need clear step-by-step guidance for that.
 
   | Role | Token |
   | --- | --- |
-  | Large title (iOS large header, TOTP code) | `largeTitle` (30) |
+  | Large title (TOTP code) | `largeTitle` (30) |
   | Navigation header title | `headline` (17) |
   | Screen/hero title, sheet title, empty-state title, onboarding title | `title` (22) |
   | Section header | `sectionHeader` |
@@ -187,7 +187,7 @@ Primitive behaviour worth knowing:
   until refocused. A screen whose `lockVersion` effect clears secrets (detail, editor, backup,
   import) opts out with `freezeOnBlur: false`; do the same for any new screen like that.
 - **Toasts**: announced once with `announceForAccessibility` (no live region); placed under the
-  current screen's header (taller on the vault list: iOS large title, Android search bar).
+  current screen's header (taller on Android's vault list, which has a search bar).
 - **Reading vault state**: `useVaultState((s) => s.sessionLocked)` for the narrowest slice
   you need and `useVaultActions()` for actions; never `useVault()` in UI (it re-renders on
   every toast and lock). A screen about one entry selects that entry, not the whole list.

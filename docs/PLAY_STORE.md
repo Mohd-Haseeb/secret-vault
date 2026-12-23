@@ -16,7 +16,7 @@ so they can be pasted by hand today or uploaded by a tool later.
 | Phone screenshots | `images/phoneScreenshots/` (8), 1080×1920 | 2–8 |
 | 7-inch tablet screenshots | `images/sevenInchScreenshots/` (3), 1440×2560 | up to 8 |
 | 10-inch tablet screenshots | `images/tenInchScreenshots/` (3), 1440×2560 | up to 8 |
-| Release notes (versionCode 9) | `changelogs/9.txt` | 500 |
+| Release notes (versionCode 10) | `changelogs/10.txt` | 500 |
 
 The listing must match the app. Passkeys are left out of the description until they are verified
 on a device (`docs/PASSKEYS.md`); add them then. The same goes for the features added on 2026-12-22
@@ -65,7 +65,7 @@ new phone): see `docs/ROADMAP.md`.
 
 1. `npx tsc --noEmit && npx jest`, then the manual checks in `docs/RELEASE.md`.
 2. Confirm `android.versionCode` in `app.json` is higher than every upload so far (Play Console →
-   App bundle explorer). It is 9 (versionName 1.1.0); gaps are fine.
+   App bundle explorer). It is 10 (versionName 1.1.0); gaps are fine.
 3. `npm run build:android:bundle` (runs `expo prebuild --clean` first) →
    `android/app/build/outputs/bundle/release/app-release.aab`, signed with the upload key in
    `~/.android-signing/`. Copy the AAB and its `dist/sourcemaps/` map somewhere safe.
@@ -106,8 +106,9 @@ Screenshots are real captures from the Dev variant with fictional demo data, fra
   measured before the change stayed clipped: section headers read "PINN 2" and "ALL 1". React
   Native doesn't re-measure existing text nodes, so `DisplayRemount` now remounts the screens and
   keeps the navigation state. A screen with typed input stays clipped until it is closed.
-- **Backup restore (fixed 2026-12-08, needs a device check).** Restore and "Check file without
-  restoring" failed on every file on Android and iOS: `decryptBackup` passed the GCM tag to
-  expo-crypto as a base64 string, which the native `fromParts` rejects, and the error was
-  reported as "wrong password". Backup files themselves were always written correctly, so
-  existing backups open after the fix. Confirm on a device before release (see `RELEASE.md`).
+- **Backup restore (fixed 2026-12-22, confirmed on a Pixel 10 Pro).** No backup made before
+  versionCode 10 could be restored, on Android or iOS: the encrypted data was written as a JSON
+  object of bytes instead of base64 (see "Encrypted backup" in `AGENTS.md`). An earlier fix on
+  2026-12-08 only covered how the GCM tag is passed when decrypting. Nothing is missing from those
+  files, and versionCode 10 opens them. Older versions can't, so tell anyone who has one to update
+  before relying on a backup.

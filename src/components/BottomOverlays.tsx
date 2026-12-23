@@ -9,8 +9,6 @@ import UndoBanner from './UndoBanner';
 
 /** Approximate native header heights (the toast sits just below the header). */
 const HEADER_HEIGHT = Platform.OS === 'ios' ? 44 : 56;
-/** iOS large title (vault list) adds a second row under the navigation bar. */
-const IOS_LARGE_TITLE_HEIGHT = 52;
 /** Android compact vault list: M3 search bar (8 + 56 + 4) instead of a header. */
 const ANDROID_SEARCH_BAR_HEIGHT = 68;
 const GAP = 8;
@@ -37,7 +35,7 @@ function useCurrentRouteName(
 }
 
 type Props = {
-  /** Lets the toast clear the vault list's taller top bar (iOS large title, Android search bar). */
+  /** Lets the toast clear the vault list's taller top bar (Android search bar). */
   navigationRef?: NavigationContainerRefWithCurrent<RootStackParamList>;
 };
 
@@ -51,10 +49,9 @@ const BottomOverlays: React.FC<Props> = ({ navigationRef }) => {
   const routeName = useCurrentRouteName(navigationRef);
   const { isExpanded } = useResponsiveLayout();
   let headerHeight = HEADER_HEIGHT;
-  if (routeName === 'VaultList') {
-    // Mirrors VaultListScreen: Android compact windows swap the header for a search bar.
-    if (Platform.OS === 'ios') headerHeight += IOS_LARGE_TITLE_HEIGHT;
-    else if (Platform.OS === 'android' && !isExpanded) headerHeight = ANDROID_SEARCH_BAR_HEIGHT;
+  // Mirrors VaultListScreen: Android compact windows swap the header for a search bar.
+  if (routeName === 'VaultList' && Platform.OS === 'android' && !isExpanded) {
+    headerHeight = ANDROID_SEARCH_BAR_HEIGHT;
   }
   const sides = { paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right };
   return (

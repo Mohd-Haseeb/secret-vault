@@ -8,8 +8,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 const STORE_DIR = '.attachments/';
 /** Decrypted copies for viewing and "Open with". */
 const OPENED_DIR = 'opened-attachments/';
-/** Where expo-document-picker puts its copies, on both platforms. */
-const PICKED_DIR = 'DocumentPicker/';
+/** Where expo-document-picker (both platforms) and expo-image-picker (iOS) put their copies. */
+const PICKED_DIRS = ['DocumentPicker/', 'ImagePicker/'];
 /** Encrypted backups made for saving or sharing, each in a folder named after when it was made. */
 const EXPORTS_DIR = 'exports/';
 /** How long an app that was given a backup may take to read it. */
@@ -64,10 +64,12 @@ export async function eraseAttachmentStore(): Promise<void> {
 export async function clearPickedCopies(): Promise<void> {
   const cache = FileSystem.cacheDirectory;
   if (!cache) return;
-  try {
-    await FileSystem.deleteAsync(`${cache}${PICKED_DIR}`, { idempotent: true });
-  } catch (error) {
-    console.warn('Failed to clear picked files', error);
+  for (const dir of PICKED_DIRS) {
+    try {
+      await FileSystem.deleteAsync(`${cache}${dir}`, { idempotent: true });
+    } catch (error) {
+      console.warn('Failed to clear picked files', error);
+    }
   }
 }
 

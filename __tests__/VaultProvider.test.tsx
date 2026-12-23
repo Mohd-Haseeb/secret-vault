@@ -252,6 +252,12 @@ describe('VaultProvider', () => {
         allowScreenCaptureAsync: jest.Mock;
       }
     ).preventScreenCaptureAsync.mockResolvedValue(undefined);
+    const cover = require('expo-screen-capture') as {
+      enableAppSwitcherProtectionAsync: jest.Mock;
+      disableAppSwitcherProtectionAsync: jest.Mock;
+    };
+    cover.enableAppSwitcherProtectionAsync.mockResolvedValue(undefined);
+    cover.disableAppSwitcherProtectionAsync.mockResolvedValue(undefined);
     (
       require('expo-screen-capture') as { allowScreenCaptureAsync: jest.Mock }
     ).allowScreenCaptureAsync.mockResolvedValue(undefined);
@@ -449,7 +455,28 @@ describe('VaultProvider', () => {
   it('locks immediately when leaving with the immediate timeout', async () => {
     await renderProvider();
     act(() => appStateListener?.('inactive'));
+    act(() => appStateListener?.('background'));
     expect(latestVault?.sessionLocked).toBe(true);
+  });
+
+  it('stays unlocked behind Control Center or a permission alert (iOS inactive)', async () => {
+    const now = jest.spyOn(Date, 'now');
+    now.mockReturnValue(1_000_000);
+    await renderProvider();
+    act(() => appStateListener?.('inactive'));
+    expect(latestVault?.sessionLocked).toBe(false);
+    now.mockReturnValue(1_060_000);
+    act(() => appStateListener?.('active'));
+    expect(latestVault?.sessionLocked).toBe(false);
+    expect(latestVault?.lockVersion).toBe(0);
+  });
+
+  it('covers the app in the iOS app switcher', async () => {
+    const { enableAppSwitcherProtectionAsync } =
+      require('expo-screen-capture') as { enableAppSwitcherProtectionAsync: jest.Mock };
+    enableAppSwitcherProtectionAsync.mockClear();
+    await renderProvider({ settings: { blockScreenshots: false } });
+    expect(enableAppSwitcherProtectionAsync).toHaveBeenCalledWith(1);
   });
 
   it('does not lock because of the auth prompt moving AppState', async () => {

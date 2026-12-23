@@ -19,7 +19,10 @@ const CONFIRM_TEXT: Record<Confirming, { title: string; subtitle: string; button
   },
   remove: {
     title: 'Turn off vault password?',
-    subtitle: 'Your phone’s PIN, pattern or password will open the vault again.',
+    subtitle:
+      Platform.OS === 'ios'
+        ? 'Your phone’s passcode will open the vault again.'
+        : 'Your phone’s PIN, pattern or password will open the vault again.',
     button: 'Turn off',
   },
   biometrics: {

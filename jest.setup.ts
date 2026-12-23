@@ -1,6 +1,8 @@
 jest.mock('expo-screen-capture', () => ({
   allowScreenCaptureAsync: jest.fn().mockResolvedValue(undefined),
   preventScreenCaptureAsync: jest.fn().mockResolvedValue(undefined),
+  enableAppSwitcherProtectionAsync: jest.fn().mockResolvedValue(undefined),
+  disableAppSwitcherProtectionAsync: jest.fn().mockResolvedValue(undefined),
 }));
 
 

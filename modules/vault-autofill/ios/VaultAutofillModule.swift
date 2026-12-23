@@ -294,7 +294,10 @@ public class VaultAutofillModule: Module {
 
   private var accessGroup: String? {
     let group = Bundle.main.object(forInfoDictionaryKey: "SecretVaultKeychainGroup") as? String
-    guard let group = group, !group.isEmpty, !group.contains("$(") else { return nil }
+    // An unsigned build has no team, so the prefix is empty or unresolved and the entitlement
+    // doesn't exist: every keychain call would fail. A real group starts with the 10-character team id.
+    guard let group = group,
+          group.range(of: "^[A-Z0-9]{10}\\.", options: .regularExpression) != nil else { return nil }
     return group
   }
 
@@ -654,7 +657,8 @@ public class VaultAutofillModule: Module {
     let root = active?.windows.first { $0.isKeyWindow }?.rootViewController
       ?? active?.windows.first?.rootViewController
     var vc = root
-    while let presented = vc?.presentedViewController {
+    // A sheet that is closing can't present anything: the picker would never appear.
+    while let presented = vc?.presentedViewController, !presented.isBeingDismissed {
       vc = presented
     }
     return vc
@@ -683,10 +687,10 @@ public class VaultAutofillModule: Module {
       relativeTo: nil,
       bookmarkDataIsStale: &isStale
     )
-    guard url.startAccessingSecurityScopedResource() else {
-      throw vaultError("Backup folder access was lost", code: 11)
-    }
-    defer { url.stopAccessingSecurityScopedResource() }
+    // False for a folder that needs no scope (inside the app's own Documents). Where access really
+    // is lost, reading or writing below fails and is reported.
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     if isStale,
        let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
       UserDefaults.standard.set(refreshed, forKey: autoBackupBookmarkKey)
@@ -927,7 +931,7 @@ public class VaultAutofillModule: Module {
           options[.expirationDate] = Date().addingTimeInterval(ms / 1000.0)
         }
         UIPasteboard.general.setItems(
-          [[UTType.plainText.identifier: text]],
+          [[UTType.utf8PlainText.identifier: text]],
           options: options
         )
         let count = UIPasteboard.general.changeCount

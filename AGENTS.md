@@ -50,6 +50,10 @@ This repository is a local-only secret manager mobile app built with Expo, React
     changes, because React Native keeps the old text measurements. Waits while the vault is locked
     or a screen in `TYPED_INPUT_ROUTES` is open: add new screens that hold typed input there, and
     to `PENDING_SAVE_HOLD_ROUTES` in `PendingSaveSheet.tsx`
+- `src/utils/pickPhoto.ts`
+  - iOS only: the system photo picker (`expo-image-picker`), since the document picker shows only
+    Files. Excluded from Android autolinking in `package.json`; app.json lists its config plugin
+    only to keep `RECORD_AUDIO` out (Expo runs the plugin even when it isn't listed)
 - `plugins/withReleaseSigning.js`
   - adds Android release signing on every prebuild (credentials from `~/.gradle/gradle.properties`)
 - `plugins/withReleaseNoNetwork.js`
@@ -148,9 +152,15 @@ This repository is a local-only secret manager mobile app built with Expo, React
   AlarmManager backstop so the clear survives process death; only the deadline is stored,
   never the text or a hash. Android hides the clipboard from background apps, so a clear that
   runs in the background can't check the clip is still ours and clears blind
+- Locking wipes a copied value at once, except when iOS locks because the app was left
+  (`lockOnLeaving`): the copy stays for the app it was made for, and iOS removes it at the clipboard
+  timeout itself (`expirationDate`). Wiping it there made copied passwords impossible to paste
 - Screenshot blocking is wired with `expo-screen-capture`
 - The vault starts locked on cold start when device auth is available, and locks again after
   leaving the foreground per the lock timeout (measured by timestamps, not JS timers)
+- iOS `inactive` (Control Center, a permission alert, the app switcher) is not leaving: only
+  `background` locks or starts the timeout. While `inactive` the app is covered natively
+  (`enableAppSwitcherProtectionAsync`), plus `PrivacyCover` when Reduce Transparency is on
 
 ### Vault password (optional): an explicit, user-requested change to the model
 
@@ -785,7 +795,13 @@ npm start
   alongside the Play build for USB testing
 - iOS "Join on this phone" for Wi-Fi: build with `IOS_WIFI_JOIN=1` once the App ID has the
   Hotspot Configuration capability (otherwise the button is hidden)
-- iOS builds run on GitHub Actions (`.github/workflows/build-ios.yml`); `eas.json` is optional
+- iOS builds run on GitHub Actions (`.github/workflows/build-ios.yml`); `eas.json` is optional. The
+  workflow's run number is the iOS build number, shown in Settings → About: check it against the run
+  before debugging a report, since every build has the same version
+- Don't combine `headerLargeTitle` with `headerTransparent: false` in the stack: before iOS 26 the
+  screen's buttons are then measured a header's height too high, and any tap that moves is dropped
+- Never open a system sheet (share sheet, picker) over a React Native `Modal` on iOS: if the modal
+  closes first, an invisible window stays and blocks the app. Close it, wait 350 ms, then open
 - `.github/workflows/test.yml` runs the type check, Jest in three shards and the extension's
   `npm run check` (Chrome and Firefox builds) on every push and pull request
 - iOS autofill: run the iOS workflow with `ios_autofill: true` once the extension App ID,

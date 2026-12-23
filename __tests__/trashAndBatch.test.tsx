@@ -2,6 +2,7 @@ import { act, configure, render, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
 import React from 'react';
+import { AppState, AppStateStatus, Platform } from 'react-native';
 import {
   loadSecretSummaries,
   loadVaultIndex,
@@ -348,6 +349,34 @@ describe('Trash, Batch actions, Clipboard wipe on lock, and Passkey replacement'
       vault.lockNow();
     });
     await waitFor(() => expect(mockClearSensitiveClipboard).toHaveBeenCalledTimes(1));
+  });
+
+  it.each([
+    ['ios', 0],
+    ['android', 1],
+  ] as const)('on %s, leaving the app wipes a native copy %i times', async (os, wipes) => {
+    const originalOs = Platform.OS;
+    Platform.OS = os;
+    const listeners: ((state: AppStateStatus) => void)[] = [];
+    const addEventListener = AppState.addEventListener;
+    AppState.addEventListener = ((_type: string, listener: (state: AppStateStatus) => void) => {
+      listeners.push(listener);
+      return { remove: () => undefined };
+    }) as never;
+    try {
+      await mount();
+      mockCopySensitiveText.mockResolvedValue(true);
+      mockClearSensitiveClipboard.mockClear();
+      await act(async () => {
+        expect(await vault.copyText('secret-native', 'Password')).toBe(true);
+      });
+      await act(async () => listeners.forEach((listener) => listener('background')));
+      expect(vault.sessionLocked).toBe(true);
+      expect(mockClearSensitiveClipboard).toHaveBeenCalledTimes(wipes);
+    } finally {
+      Platform.OS = originalOs;
+      AppState.addEventListener = addEventListener;
+    }
   });
 
   it('moves a superseded vault passkey (same rpId, userHandle, binding) to Recently deleted', async () => {

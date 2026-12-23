@@ -66,7 +66,11 @@ const EditorWebsitesSection: React.FC<Props> = ({
           ref={websiteRef}
           placeholder="Add website or app"
           error={websiteError}
-          helper="Used for autofill, e.g. github.com or com.instagram.android"
+          helper={
+            Platform.OS === 'ios'
+              ? 'The site you sign in to, e.g. github.com'
+              : 'Used for autofill, e.g. github.com or com.instagram.android'
+          }
           value={websiteInput}
           onChangeText={onChangeWebsiteInput}
           onSubmitEditing={onAddWebsite}

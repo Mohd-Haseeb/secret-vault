@@ -147,6 +147,20 @@ iOS automatic backups write to the app's `Documents/Backups` folder. app.json se
 (On My iPhone > Secret Vault). Confirm on a real device that the folder appears and that a
 restore from there works.
 
+After installing a build, check that Settings → About shows the workflow's run number, then on the
+iPhone:
+
+- vault list: tap an entry, New, Settings, Lock, the filter chips and the mode switch, letting the
+  finger slide a little on each; all must respond
+- lock timeout "Immediately": copy a password, switch to Safari and paste it; it's gone from the
+  clipboard after the timeout
+- open Control Center and close it, and allow the camera from a half-filled new login: the vault stays
+  open and nothing typed is lost. Going home does lock it
+- app switcher: the card is blurred; with Reduce Transparency on, it's blank
+- 2FA scanner: back button works, "From image" opens Photos and reads a screenshot of a code
+- attached files: "Add photo" opens Photos; open the picture, "Open with…", then "Save Image"
+- restore a backup made on Android; save one to Files and check it
+
 ## EAS notes (optional)
 
 Project files already exist:

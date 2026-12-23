@@ -404,7 +404,13 @@ const ScreenLockStep: React.FC<{ next: () => void }> = ({ next }) => {
       footer={
         has === false ? (
           <>
-            <Button title="Open security settings" icon="settings-outline" onPress={openSecurity} size="lg" fullWidth />
+            <Button
+              title={Platform.OS === 'ios' ? 'Open Settings' : 'Open security settings'}
+              icon="settings-outline"
+              onPress={openSecurity}
+              size="lg"
+              fullWidth
+            />
             <Button title="Continue without a lock" variant="tertiary" onPress={next} fullWidth />
           </>
         ) : (
@@ -422,7 +428,11 @@ const ScreenLockStep: React.FC<{ next: () => void }> = ({ next }) => {
         <Callout
           tone="warning"
           title="No screen lock found"
-          body="Without one, the vault can’t be locked, and autofill and passkeys won’t work. Set a PIN, pattern, fingerprint or face unlock in your phone’s settings, then come back."
+          body={
+            Platform.OS === 'ios'
+              ? 'Without one, the vault can’t be locked. Set a passcode and Face ID or Touch ID in your phone’s settings, then come back.'
+              : 'Without one, the vault can’t be locked, and autofill and passkeys won’t work. Set a PIN, pattern, fingerprint or face unlock in your phone’s settings, then come back.'
+          }
         />
       ) : has ? (
         <Callout

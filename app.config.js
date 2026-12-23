@@ -10,6 +10,9 @@
 //                  offer "Join on this phone" on iOS. Needs that capability on the
 //                  App ID (and in the provisioning profile) first.
 //
+// IOS_BUILD_NUMBER=n  the iOS build number (Settings -> About). The iOS workflow passes its
+//                  run number, so an installed build can be matched to its code.
+//
 // Always: Keystore-bound stores are excluded from Android backup / device transfer
 // (plugins/withBackupExclusions.js); release Android builds drop INTERNET and SYSTEM_ALERT_WINDOW
 // (plugins/withReleaseNoNetwork.js; debug builds keep them for Metro), and all
@@ -42,6 +45,10 @@ module.exports = ({ config }) => {
       './plugins/withBackupExclusions',
     ],
   };
+
+  if (process.env.IOS_BUILD_NUMBER) {
+    next = { ...next, ios: { ...next.ios, buildNumber: process.env.IOS_BUILD_NUMBER } };
+  }
 
   if (process.env.IOS_AUTOFILL === '1') {
     next = { ...next, plugins: [...(next.plugins ?? []), './plugins/withIosAutofill'] };

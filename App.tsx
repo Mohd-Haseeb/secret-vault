@@ -19,6 +19,7 @@ import { setDiagnosticRouteProvider } from './src/diagnostics/log';
 import VaultLockOverlay from './src/components/VaultLockOverlay';
 import VaultPasswordPrompt from './src/components/VaultPasswordPrompt';
 import PendingSaveSheet from './src/components/app/PendingSaveSheet';
+import PrivacyCover from './src/components/app/PrivacyCover';
 import OnboardingGate from './src/onboarding/OnboardingGate';
 import { linking } from './src/navigation/linking';
 import { RootStackParamList } from './src/navigation/types';
@@ -139,10 +140,11 @@ function ThemedApp() {
                 <Stack.Navigator
                   screenLayout={renderScreenLayout}
                   screenOptions={{
-                    // On iOS the system draws the Liquid Glass navigation bar;
-                    // a custom header background would switch it off.
+                    // iOS draws its own navigation bar. Don't combine headerLargeTitle with
+                    // `headerTransparent: false`: before iOS 26 every button on the screen is then
+                    // measured a header's height too high, and a tap that moves at all is dropped.
                     ...(Platform.OS === 'ios'
-                      ? { headerTransparent: false }
+                      ? null
                       : { headerStyle: { backgroundColor: colors.surface } }),
                     headerTintColor: colors.text,
                     headerTitleStyle: {
@@ -167,13 +169,6 @@ function ThemedApp() {
                       title: 'Vault',
                       // Reached by reset from Onboarding: fade instead of sliding.
                       animation: anim('fade'),
-                      headerLargeTitle: Platform.OS === 'ios',
-                      headerLargeTitleShadowVisible: false,
-                      headerLargeTitleStyle: {
-                        color: colors.text,
-                        fontSize: textStyles.largeTitle.fontSize,
-                        fontWeight: textStyles.largeTitle.fontWeight,
-                      },
                     }}
                   />
                   <Stack.Screen
@@ -208,8 +203,8 @@ function ThemedApp() {
                     getComponent={loadTotpScan}
                     options={{
                       title: 'Scan 2FA QR code',
+                      // Not an iOS modal: that would cover the lock overlay and the toasts.
                       animation: anim('slide_from_bottom'),
-                      ...(Platform.OS === 'ios' ? { presentation: 'modal' as const } : null),
                     }}
                   />
                   <Stack.Screen
@@ -293,6 +288,7 @@ function ThemedApp() {
             <RemountOnDisplayChange>
               <VaultLockOverlay />
             </RemountOnDisplayChange>
+            <PrivacyCover />
           </View>
         </NavigationContainer>
   );

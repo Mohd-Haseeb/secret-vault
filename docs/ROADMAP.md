@@ -28,6 +28,9 @@ Shipped (see `AGENTS.md` → Current product features for the full list):
   backups, sharing and the camera still work
 - passkey interop with real sites/browsers (`docs/PASSKEYS.md`)
 - first signed iOS build (autofill extension, Wi-Fi join, reminders)
+- iOS fixes of 2026-12-23, never run on a device: taps on the vault list, copy then paste in
+  another app, Control Center and the camera alert not locking, the app switcher cover, photos for
+  attachments and QR codes, sharing an attached picture (steps in `docs/RELEASE.md`)
 - everything added on 2026-12-22 has only run in tests. On a device, check: vault password (app,
   autofill, sign-in sheet), attached files, card autofill, reminders, Google Authenticator import,
   moving to a new phone, emergency sheet, wallpaper colours, the clipped-text fix, backup restore

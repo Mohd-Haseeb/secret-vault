@@ -4,7 +4,7 @@ import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyboardAvoidingView, ScrollView, Text, TextInput, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, ScrollView, Text, TextInput, View } from 'react-native';
 import { canSaveCopy, hasNativeArgon2id, saveCopy } from '../../modules/vault-autofill';
 import type { BackupVerifyResult } from '../backup/verify';
 import { MIN_BACKUP_PASSWORD_LENGTH } from '../backup/constants';
@@ -240,6 +240,12 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
     if (!shared) {
       haptics.warning();
       showStatusMessage({ tone: 'error', text: 'The backup couldn’t be shared. Try again.' });
+    } else if (Platform.OS === 'ios') {
+      // iOS reports a closed share sheet and a saved file the same way.
+      showStatusMessage({
+        tone: 'info',
+        text: 'Make sure the backup was saved. If you closed the sheet without picking a place, export it again.',
+      });
     }
     return shared;
   };
@@ -584,6 +590,12 @@ const BackupScreen: React.FC<Props> = ({ navigation, route }) => {
             loading={verifying}
             fullWidth
           />
+          {!argon2Available && (importing || verifying) ? (
+            <Text style={styles.muted} accessibilityLiveRegion="polite">
+              A backup made with “Stronger (Argon2id)” can take several minutes on this phone. Keep the
+              app open.
+            </Text>
+          ) : null}
           {verified ? (
             <View accessibilityLiveRegion="polite">
               <Callout
